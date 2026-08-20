@@ -348,8 +348,8 @@ function comparePlanScore(a, b) {
 
     if (a.violations !== b.violations) return a.violations - b.violations;
     if (a.blanks !== b.blanks) return a.blanks - b.blanks;
-    if (a.restTargetPenalty !== b.restTargetPenalty) return a.restTargetPenalty - b.restTargetPenalty;
     if (a.missingDoubleRest !== b.missingDoubleRest) return a.missingDoubleRest - b.missingDoubleRest;
+    if (a.restTargetPenalty !== b.restTargetPenalty) return a.restTargetPenalty - b.restTargetPenalty;
     const aWorkOverflow = Math.max(0, a.workRange - 1);
     const bWorkOverflow = Math.max(0, b.workRange - 1);
     if (aWorkOverflow !== bWorkOverflow) return aWorkOverflow - bWorkOverflow;
@@ -473,6 +473,8 @@ function createAutoShiftContext(attempt = 0) {
             };
         })
         .filter(state => isAutoTargetStaff(state.staff));
+
+    applyMonthlyRestTargetMix(staffStates, year, month, days);
 
     staffStates.forEach(state => {
         state.shifts.forEach(shift => addShiftToCounts(state.counts, shift));
@@ -1103,64 +1105,67 @@ function repairRestDayBounds(context) {
             replaceAutoShift(state, workDay, "休");
         }
 
-        reduceRestDaysTowardTarget(context, state);
+        trimRestDaysToTarget(context, state);
     });
 
 }
 
-function reduceRestDaysTowardTarget(context, state) {
+function trimRestDaysToTarget(context, state) {
 
     let guard = 0;
 
-    while (countRestDays(state) > state.targetRestDays && countRestDays(state) > AUTO_SHIFT_CONFIG.minRestDays && guard < context.days) {
+    while (state.counts.rest > state.targetRestDays && state.counts.rest > AUTO_SHIFT_CONFIG.minRestDays && guard < context.days) {
         guard++;
 
-        const restored = getRestDays(state).some(restDay => {
-            if (!canUseAutoRestForWorkRestore(state, restDay)) return false;
-
-            return getRestReplacementShifts(context, state, restDay).some(shift => {
-                return restoreAutoRestAsWorkIfBetter(context, state, restDay, shift);
-            });
+        const restDay = getRestDaysForTargetTrim(state).find(day => {
+            return getRestReplacementShifts(context, state, day).some(shift => canReplaceRestWithWork(context, state, day, shift));
         });
 
-        if (!restored) break;
+        if (restDay === undefined) break;
+
+        const shift = getRestReplacementShifts(context, state, restDay)
+            .find(candidate => canReplaceRestWithWork(context, state, restDay, candidate));
+
+        if (!shift) break;
+
+        replaceAutoShift(state, restDay, shift);
     }
 
 }
 
-function canUseAutoRestForWorkRestore(state, day) {
+function getRestDaysForTargetTrim(state) {
 
-    if (state.fixed[day]) return false;
-    if (!isAutoAssignedCell(state.cells[day])) return false;
-    if (isRequiredAutoCell(state.cells[day])) return false;
-    return true;
+    return getRestDays(state)
+        .filter(day => !state.fixed[day])
+        .filter(day => isAutoAssignedCell(state.cells[day]))
+        .filter(day => !isRequiredAutoCell(state.cells[day]))
+        .sort((a, b) => {
+            return getDoubleRestPreservationScore(state, b) - getDoubleRestPreservationScore(state, a);
+        });
 
 }
 
-function restoreAutoRestAsWorkIfBetter(context, state, day, shift) {
+function getDoubleRestPreservationScore(state, day) {
 
-    const before = scoreAutoShiftPlan(context);
-    const snapshot = captureContextSnapshot(context);
+    const before = hasConsecutiveRest(state) ? 1 : 0;
+    const original = state.shifts[day];
+    state.shifts[day] = "";
+    const after = hasConsecutiveRest(state) ? 1 : 0;
+    state.shifts[day] = original;
+    return after - before;
 
-    replaceAutoShift(state, day, "");
-    if (!canAssignShift(context, state, day, shift)) {
-        restoreContextSnapshot(context, snapshot);
-        return false;
-    }
+}
 
-    assignShift(state, day, shift, true);
+function canReplaceRestWithWork(context, state, day, shift) {
 
-    const after = scoreAutoShiftPlan(context);
-    if (after.violations === 0
-        && after.blanks === before.blanks
-        && after.restTargetPenalty < before.restTargetPenalty
-        && after.missingDoubleRest <= before.missingDoubleRest
-        && after.threeRestBlocks <= before.threeRestBlocks) {
-        return true;
-    }
+    if (!isWorkShift(shift)) return false;
 
-    restoreContextSnapshot(context, snapshot);
-    return false;
+    const original = state.shifts[day];
+    state.shifts[day] = "";
+    const canAssign = canAssignShift(context, state, day, shift);
+    state.shifts[day] = original;
+
+    return canAssign;
 
 }
 
@@ -1186,10 +1191,8 @@ function polishAutoShift(context) {
 
     localRegenerateTroubleWindows(context);
     improveCategoryTargets(context);
-    improveWeekendBalanceByPairedExchange(context);
     improveFinalDoubleRest(context);
     improveNight1LongRuns(context);
-    improveWeekendBalanceByPairedExchange(context);
 
 }
 
@@ -1204,6 +1207,62 @@ function determineTargetRestDays(previousRestCount) {
     }
 
     return AUTO_SHIFT_CONFIG.minRestDays;
+
+}
+
+function applyMonthlyRestTargetMix(staffStates, year, month, days) {
+
+    if (staffStates.length <= 1) return;
+    if (!shouldMixRestTargets(days)) return;
+
+    const targets = staffStates.map(state => state.targetRestDays);
+    const hasEight = targets.includes(AUTO_SHIFT_CONFIG.minRestDays);
+    const hasNine = targets.includes(AUTO_SHIFT_CONFIG.maxRestDays);
+
+    const desiredNineCount = Math.max(1, Math.min(staffStates.length - 1, Math.round(staffStates.length / 2)));
+    const orderedStates = getRestTargetRotationOrder(staffStates, year, month);
+    const currentNineCount = targets.filter(target => target === AUTO_SHIFT_CONFIG.maxRestDays).length;
+
+    if (currentNineCount === desiredNineCount && hasEight && hasNine) return;
+
+    if (currentNineCount < desiredNineCount) {
+        orderedStates
+            .filter(state => state.targetRestDays === AUTO_SHIFT_CONFIG.minRestDays)
+            .slice(0, desiredNineCount - currentNineCount)
+            .forEach(state => {
+                state.targetRestDays = AUTO_SHIFT_CONFIG.maxRestDays;
+            });
+        return;
+    }
+
+    orderedStates
+        .filter(state => state.targetRestDays === AUTO_SHIFT_CONFIG.maxRestDays)
+        .slice(0, currentNineCount - desiredNineCount)
+        .forEach(state => {
+            state.targetRestDays = AUTO_SHIFT_CONFIG.minRestDays;
+        });
+
+}
+
+function shouldMixRestTargets(days) {
+
+    return days >= 30;
+
+}
+
+function getRestTargetRotationOrder(staffStates, year, month) {
+
+    return staffStates
+        .slice()
+        .sort((a, b) => {
+            return getRestTargetRotationScore(a, year, month) - getRestTargetRotationScore(b, year, month);
+        });
+
+}
+
+function getRestTargetRotationScore(state, year, month) {
+
+    return (Number(state.staff.id) * 17 + year * 3 + month * 11) % 97;
 
 }
 
@@ -1224,10 +1283,6 @@ function improveFinalDoubleRest(context) {
             restoreContextSnapshot(context, snapshot);
             break;
         }
-    }
-
-    if (scoreAutoShiftPlan(context).missingDoubleRest > 0) {
-        improveDoubleRestByLocalRegeneration(context);
     }
 
 }
@@ -1403,18 +1458,20 @@ function findDoubleRestSwapForDay(context, state, restDay, targetDay) {
         if (partner.fixed[targetDay] || !isAutoAssignedCell(partner.cells[targetDay])) return;
         if (!isRestShift(partner.shifts[targetDay])) return;
 
-        const direct = testFinalDoubleRestAdjustment(context, {
-            state,
-            partner,
-            restDay,
-            targetDay,
-            targetShift: state.shifts[targetDay],
-            giveBackDay: null,
-            giveBackShift: ""
-        });
+        if (canAddAutoRestWithinTarget(state)) {
+            const direct = testFinalDoubleRestAdjustment(context, {
+                state,
+                partner,
+                restDay,
+                targetDay,
+                targetShift: state.shifts[targetDay],
+                giveBackDay: null,
+                giveBackShift: ""
+            });
 
-        if (direct && (!best || comparePlanScore(direct.score, best.score) < 0)) {
-            best = direct;
+            if (direct && (!best || comparePlanScore(direct.score, best.score) < 0)) {
+                best = direct;
+            }
         }
 
         getRestDays(state).forEach(giveBackDay => {
@@ -1689,142 +1746,20 @@ function isCategoryReplacementBetter(before, after) {
 
 }
 
-function improveWeekendBalanceByPairedExchange(context) {
-
-    for (let pass = 0; pass < 4; pass++) {
-        const before = scoreAutoShiftPlan(context);
-        if (before.weekendRange < 2) break;
-
-        const candidate = findWeekendPairedExchange(context);
-        if (!candidate) break;
-
-        const snapshot = captureContextSnapshot(context);
-        applyWeekendPairedExchange(candidate);
-
-        const after = scoreAutoShiftPlan(context);
-        if (!isWeekendPairExchangeBetter(before, after)) {
-            restoreContextSnapshot(context, snapshot);
-            break;
-        }
-    }
-
-}
-
-function findWeekendPairedExchange(context) {
-
-    const highStates = getStatesWithExtremeCount(context, "weekendWork", "high");
-    const lowStates = getStatesWithExtremeCount(context, "weekendWork", "low");
-    let best = null;
-
-    highStates.forEach(highState => {
-        lowStates.forEach(lowState => {
-            if (highState === lowState) return;
-
-            getWeekendWorkDays(context, highState).forEach(weekendDay => {
-                getWeekdayWorkDays(context, lowState).forEach(weekdayDay => {
-                    const candidate = testWeekendPairedExchange(context, highState, lowState, weekendDay, weekdayDay);
-                    if (!candidate) return;
-
-                    if (!best || comparePlanScore(candidate.score, best.score) < 0) {
-                        best = candidate;
-                    }
-                });
-            });
-        });
-    });
-
-    return best;
-
-}
-
-function testWeekendPairedExchange(context, highState, lowState, weekendDay, weekdayDay) {
-
-    if (!canSwapAutoCells(highState, lowState, weekendDay)) return null;
-    if (!canSwapAutoCells(highState, lowState, weekdayDay)) return null;
-    if (!isWeekend(context, weekendDay) || isWeekend(context, weekdayDay)) return null;
-    if (!isWorkShift(highState.shifts[weekendDay])) return null;
-    if (!isRestShift(lowState.shifts[weekendDay])) return null;
-    if (!isRestShift(highState.shifts[weekdayDay])) return null;
-    if (!isWorkShift(lowState.shifts[weekdayDay])) return null;
-
-    const before = scoreAutoShiftPlan(context);
-    const snapshot = captureContextSnapshot(context);
-
-    const weekendShift = highState.shifts[weekendDay];
-    const weekdayShift = lowState.shifts[weekdayDay];
-
-    setAutoShiftValue(highState, weekendDay, "休");
-    setAutoShiftValue(lowState, weekendDay, weekendShift);
-    setAutoShiftValue(highState, weekdayDay, weekdayShift);
-    setAutoShiftValue(lowState, weekdayDay, "休");
-
-    const after = scoreAutoShiftPlan(context);
-    const accepted = isWeekendPairExchangeBetter(before, after);
-    const result = accepted
-        ? { highState, lowState, weekendDay, weekdayDay, weekendShift, weekdayShift, score: after }
-        : null;
-
-    restoreContextSnapshot(context, snapshot);
-    return result;
-
-}
-
-function applyWeekendPairedExchange(candidate) {
-
-    setAutoShiftValue(candidate.highState, candidate.weekendDay, "休");
-    setAutoShiftValue(candidate.lowState, candidate.weekendDay, candidate.weekendShift);
-    setAutoShiftValue(candidate.highState, candidate.weekdayDay, candidate.weekdayShift);
-    setAutoShiftValue(candidate.lowState, candidate.weekdayDay, "休");
-
-}
-
-function isWeekendPairExchangeBetter(before, after) {
-
-    if (after.violations !== 0) return false;
-    if (after.violations > before.violations) return false;
-    if (after.blanks > before.blanks) return false;
-    if (after.workRange > before.workRange) return false;
-    if (after.categoryTargetPenalty > before.categoryTargetPenalty) return false;
-    if (after.categoryRangePenalty > before.categoryRangePenalty) return false;
-    if (after.lateStandardPenalty > before.lateStandardPenalty) return false;
-    if (after.missingDoubleRest > before.missingDoubleRest) return false;
-    if (after.nightRange > before.nightRange) return false;
-    if (after.early1Range > before.early1Range) return false;
-    if (after.early2Range > before.early2Range) return false;
-    if (after.lateRange > before.lateRange) return false;
-    return after.weekendRange < before.weekendRange;
-
-}
-
-function getWeekendWorkDays(context, state) {
-
-    return state.shifts
-        .map((shift, day) => ({ shift, day }))
-        .filter(item => isWeekend(context, item.day))
-        .filter(item => isWorkShift(item.shift))
-        .map(item => item.day);
-
-}
-
-function getWeekdayWorkDays(context, state) {
-
-    return state.shifts
-        .map((shift, day) => ({ shift, day }))
-        .filter(item => !isWeekend(context, item.day))
-        .filter(item => isWorkShift(item.shift))
-        .map(item => item.day);
-
-}
-
 function localRegenerateTroubleWindows(context) {
 
     const windows = collectTroubleWindows(context);
+    context.localRegenerateStats = {
+        windows: windows.length,
+        rebuilds: 0
+    };
 
     for (const windowRange of windows) {
         const before = scoreAutoShiftPlan(context);
         const snapshot = captureContextSnapshot(context);
 
         clearAutoCellsInWindow(context, windowRange.start, windowRange.end);
+        context.localRegenerateStats.rebuilds++;
         rebuildLocalWindow(context, windowRange.start, windowRange.end, windowRange.variant);
         polishLocalWindow(context, windowRange.start, windowRange.end);
 
@@ -1839,42 +1774,29 @@ function localRegenerateTroubleWindows(context) {
 function collectTroubleWindows(context) {
 
     const centers = new Set();
+    let hasBlank = false;
 
     context.staffStates.forEach(state => {
         state.shifts.forEach((shift, day) => {
-            if (shift === "") centers.add(day);
+            if (shift === "") {
+                centers.add(day);
+                hasBlank = true;
+            }
         });
 
-        collectNight1LongRunCenters(state).forEach(day => centers.add(day));
-
-        if (!hasConsecutiveRest(state)) {
-            state.shifts.forEach((shift, day) => {
-                if (isRestShift(shift)) centers.add(day);
-            });
-        }
+        collectLongWorkCenters(state).forEach(day => centers.add(day));
+        collectPersonalConnectionViolationCenters(state).forEach(day => centers.add(day));
+        collectThreeRestCenters(state).forEach(day => centers.add(day));
     });
 
-    ["early2", "late", "weekendWork", "night", "early1"].forEach(key => {
-        const high = getStatesWithExtremeCount(context, key, "high");
-        const low = getStatesWithExtremeCount(context, key, "low");
-
-        high.forEach(state => {
-            state.shifts.forEach((shift, day) => {
-                if (matchesBalanceKey(context, key, shift, day)) centers.add(day);
-            });
-        });
-
-        low.forEach(state => {
-            state.shifts.forEach((shift, day) => {
-                if (shift === "" || isRestShift(shift)) centers.add(day);
-            });
-        });
-    });
+    collectRequiredRuleCenters(context).forEach(day => centers.add(day));
 
     const windows = [];
     [...centers].forEach(center => {
-        [2, 3].forEach(radius => {
-            for (let variant = 0; variant < 3; variant++) {
+        const radiuses = hasBlank ? [3, 6] : [2];
+        const variants = hasBlank ? 3 : 2;
+        radiuses.forEach(radius => {
+            for (let variant = 0; variant < variants; variant++) {
                 windows.push({
                     start: Math.max(0, center - radius),
                     end: Math.min(context.days - 1, center + radius),
@@ -1884,7 +1806,97 @@ function collectTroubleWindows(context) {
         });
     });
 
-    return windows.slice(0, 54);
+    return windows.slice(0, hasBlank ? 24 : 12);
+
+}
+
+function collectLongWorkCenters(state) {
+
+    return findLongWorkRanges(state).map(range => {
+        return Math.max(0, Math.min(state.shifts.length - 1, Math.floor((range.start + range.end - 2) / 2)));
+    });
+
+}
+
+function collectPersonalConnectionViolationCenters(state) {
+
+    const centers = [];
+
+    if (state.previousLastShift) {
+        const firstShift = state.shifts[0] || "";
+        if ((isNightShift(state.previousLastShift) && (isEarlyShift(firstShift) || firstShift === LATE_SHIFT))
+            || (state.previousLastShift === NIGHT2_SHIFT && firstShift !== REST_SHIFT)
+            || (state.previousLastShift === LATE_SHIFT && isEarlyShift(firstShift))) {
+            centers.push(0);
+        }
+    }
+
+    for (let day = 0; day < state.shifts.length - 1; day++) {
+        const shift = state.shifts[day];
+        const nextShift = state.shifts[day + 1];
+
+        if ((isNightShift(shift) && (isEarlyShift(nextShift) || nextShift === LATE_SHIFT))
+            || (shift === NIGHT2_SHIFT && nextShift !== REST_SHIFT)
+            || (shift === LATE_SHIFT && isEarlyShift(nextShift))) {
+            centers.push(day + 1);
+        }
+    }
+
+    return centers;
+
+}
+
+function collectThreeRestCenters(state) {
+
+    const centers = [];
+
+    for (let day = 0; day < state.shifts.length - 2; day++) {
+        if (isRestShift(state.shifts[day]) && isRestShift(state.shifts[day + 1]) && isRestShift(state.shifts[day + 2])) {
+            centers.push(day + 1);
+        }
+    }
+
+    return centers;
+
+}
+
+function collectRequiredRuleCenters(context) {
+
+    const centers = new Set();
+
+    const previousNight1Staff = context.staffStates.find(state => state.previousLastShift === NIGHT1_SHIFT);
+    if (previousNight1Staff && !hasShiftByOtherStaff(context, 0, EARLY1_SHIFT, previousNight1Staff)) {
+        centers.add(0);
+    }
+
+    const previousDate = getPreviousMonthLastDate(context);
+    const previousNight2Staff = context.staffStates.find(state => state.previousLastShift === NIGHT2_SHIFT);
+    if (previousDate.getDay() === 3 && previousNight2Staff && !hasShiftByOtherStaff(context, 0, EARLY2_SHIFT, previousNight2Staff)) {
+        centers.add(0);
+    }
+
+    for (let day = 0; day < context.days; day++) {
+        const date = new Date(context.year, context.month - 1, day + 1);
+
+        if (date.getDay() === 3) {
+            const night2Staff = context.staffStates.find(state => state.shifts[day] === NIGHT2_SHIFT);
+            if (!night2Staff) {
+                centers.add(day);
+            } else if (day + 1 < context.days) {
+                if (night2Staff.shifts[day + 1] !== REST_SHIFT) centers.add(day + 1);
+                if (!hasShiftByOtherStaff(context, day + 1, EARLY2_SHIFT, night2Staff)) centers.add(day + 1);
+            }
+        }
+
+        if (day >= context.days - 1) continue;
+
+        const night1Staff = context.staffStates.find(state => state.shifts[day] === NIGHT1_SHIFT);
+        if (night1Staff && !hasShiftByOtherStaff(context, day + 1, EARLY1_SHIFT, night1Staff)) {
+            centers.add(day + 1);
+        }
+    }
+
+    return [...centers];
 
 }
 
@@ -2047,7 +2059,7 @@ function rebuildLocalWindow(context, start, end, variant) {
             const shift = getFillShiftOrder(context).find(candidate => canAssignShift(context, state, day, candidate));
             if (shift) {
                 assignShift(state, day, shift, true);
-            } else if (countRestDays(state) < AUTO_SHIFT_CONFIG.maxRestDays && canAssignShift(context, state, day, "休")) {
+            } else if (canAddAutoRestWithinTarget(state) && canAssignShift(context, state, day, "休")) {
                 assignShift(state, day, "休", true);
             }
         });
@@ -2331,7 +2343,7 @@ function countFillOptions(context, state, day) {
 
     return ["早①", "早②", "遅", "夜①", "休"]
         .filter(shift => {
-            if (shift === "休" && countRestDays(state) >= AUTO_SHIFT_CONFIG.maxRestDays) return false;
+            if (shift === "休" && !canAddAutoRestWithinTarget(state)) return false;
             if (shift === "夜①" && !canUseNight1ForBlank(context, state, day)) return false;
             return canAssignShift(context, state, day, shift);
         }).length;
@@ -2799,6 +2811,7 @@ if (
 function scoreCandidate(context, state, day, shift) {
 
     let score = countWorkDays(state) * 18;
+    score += getProjectedRestTargetPenalty(state, shift) * 24;
 
     if (isNightShift(shift)) score += state.counts.night * 10;
     if (shift === "早①") score += state.counts.early1 * 9;
@@ -2820,6 +2833,31 @@ function scoreCandidate(context, state, day, shift) {
     score += getExplorationBias(context, state, day, shift);
 
     return score;
+
+}
+
+function canAddAutoRestWithinTarget(state) {
+
+    const restDays = state.counts.rest;
+    if (restDays < AUTO_SHIFT_CONFIG.minRestDays) return true;
+    return restDays < state.targetRestDays;
+
+}
+
+function getProjectedRestTargetPenalty(state, shift) {
+
+    const restDays = state.counts.rest;
+    const projectedRestDays = restDays + (isRestShift(shift) ? 1 : 0);
+
+    if (projectedRestDays > state.targetRestDays) {
+        return (projectedRestDays - state.targetRestDays) * 4;
+    }
+
+    if (isWorkShift(shift) && restDays < state.targetRestDays) {
+        return state.targetRestDays - restDays;
+    }
+
+    return Math.abs(projectedRestDays - state.targetRestDays);
 
 }
 
@@ -2963,7 +3001,7 @@ function scoreAutoShiftPlan(context) {
 function getRestTargetPenalty(context) {
 
     return context.staffStates.reduce((total, state) => {
-        return total + Math.abs(countRestDays(state) - state.targetRestDays);
+        return total + Math.abs(state.counts.rest - state.targetRestDays);
     }, 0);
 
 }
