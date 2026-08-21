@@ -53,7 +53,8 @@ const AUTO_SHIFT_CONFIG = {
     targetConsecutiveRest: 2,
     largeImbalanceThreshold: 3,
     nightBeforeWeekendLowCountWeight: 18,
-    searchAttempts: 12
+    searchAttempts: 12,
+    useV2CorePhase1: true
 };
 
 function buildTable() {
@@ -289,6 +290,16 @@ function findBestAutoShiftPlan() {
 
 function buildAutoShiftPlan(context) {
 
+    if (AUTO_SHIFT_CONFIG.useV2CorePhase1 && buildAutoShiftPlanV2Core(context)) {
+        return;
+    }
+
+    buildAutoShiftPlanLegacy(context);
+
+}
+
+function buildAutoShiftPlanLegacy(context) {
+
     placeNightShifts(context);
     repairRequiredShiftPairs(context);
     applyGlobalNextDayRules(context);
@@ -308,6 +319,1084 @@ function buildAutoShiftPlan(context) {
     repairRequiredShiftPairs(context);
     repairRestDayBounds(context);
     
+
+}
+
+function buildAutoShiftPlanV2Core(context) {
+
+    const dayPlans = createMonthlyShiftSlots(context);
+    reflectExistingSlotAssignments(context, dayPlans);
+    placeRequiredSlots(context, dayPlans);
+
+    const mandatoryDemand = createMonthlyDemand(context, dayPlans);
+    const targetWorkTotal = getTargetWorkTotal(context);
+    const optionalSlots = selectOptionalSlots(context, dayPlans, targetWorkTotal - mandatoryDemand.work);
+    const demand = createMonthlyDemand(context, dayPlans);
+    const targets = createMonthlyTargets(context, demand);
+
+    context.v2DayPlans = dayPlans;
+    context.v2MonthlyDemand = demand;
+    context.v2MonthlyTargets = targets;
+    context.v2DemandSummary = {
+        targetWorkTotal,
+        mandatoryDemand,
+        optionalAvailable: getOptionalSlots(dayPlans).length,
+        optionalNeeded: targetWorkTotal - mandatoryDemand.work,
+        optionalSelected: optionalSlots.map(slot => slot.day + 1),
+        demand
+    };
+
+    syncAssignedSlotsFromContext(context, dayPlans, targets);
+    placeDailyAssignmentSets(context, dayPlans, targets);
+    fillV2RestCells(context, targets);
+
+    return true;
+
+}
+
+function createMonthlyShiftSlots(context) {
+
+    return Array.from({ length: context.days }, (_, day) => {
+        const date = new Date(context.year, context.month - 1, day + 1);
+        const weekday = date.getDay();
+        const slots = [];
+
+        addMonthlyShiftSlot(slots, day, weekday === 4 ? EARLY2_SHIFT : EARLY1_SHIFT, weekday === 4);
+        addMonthlyShiftSlot(slots, day, LATE_SHIFT, false, weekday === 4);
+        addMonthlyShiftSlot(slots, day, weekday === 3 ? NIGHT2_SHIFT : NIGHT1_SHIFT, weekday === 3);
+
+        return {
+            day,
+            weekday,
+            slots,
+            protectedRests: []
+        };
+    });
+
+}
+
+function addMonthlyShiftSlot(slots, day, shift, required, optional = false) {
+
+    if (slots.some(slot => slot.shift === shift)) return;
+
+    slots.push({
+        id: `${day}:${shift}`,
+        day,
+        shift,
+        category: getShiftBalanceCategory(shift),
+        required,
+        optional,
+        active: !optional,
+        assigned: false,
+        assignedState: null,
+        assignedStaffId: null,
+        assignedAutoTarget: false,
+        fulfilledByManual: false,
+        fulfilledByRequired: false,
+        fulfilledByNonAuto: false
+    });
+
+}
+
+function reflectExistingSlotAssignments(context, dayPlans) {
+
+    document.querySelectorAll("#shiftBody tr").forEach(row => {
+        const staffId = Number(row.dataset.id);
+        const staff = staffList.find(item => item.id === staffId);
+        const autoTarget = isAutoTargetStaff(staff);
+        const state = context.staffStates.find(item => item.staff.id === staffId) || null;
+
+        row.querySelectorAll("td[data-shift]").forEach((cell, day) => {
+            const shift = cell.dataset.shift || "";
+            if (!isWorkShift(shift)) return;
+
+            const slot = getSlotForShift(dayPlans, day, shift);
+            if (!slot) return;
+
+            const manual = cell.dataset.source !== "auto" && cell.dataset.autoAssigned !== "true";
+            const required = cell.dataset.requiredShift === "true";
+
+            markSlotAssigned(slot, {
+                state,
+                staffId,
+                autoTarget,
+                manual,
+                required,
+                nonAuto: !autoTarget
+            });
+        });
+    });
+
+}
+
+function getSlotForShift(dayPlans, day, shift) {
+
+    const dayPlan = dayPlans[day];
+    if (!dayPlan) return null;
+    return dayPlan.slots.find(slot => slot.shift === shift) || null;
+
+}
+
+function markSlotAssigned(slot, details) {
+
+    slot.active = true;
+    slot.assigned = true;
+    slot.assignedState = details.state || null;
+    slot.assignedStaffId = details.staffId || null;
+    slot.assignedAutoTarget = !!details.autoTarget;
+    slot.fulfilledByManual = slot.fulfilledByManual || !!details.manual;
+    slot.fulfilledByRequired = slot.fulfilledByRequired || !!details.required;
+    slot.fulfilledByNonAuto = slot.fulfilledByNonAuto || !!details.nonAuto;
+
+}
+
+function createMonthlyDemand(context, dayPlans) {
+
+    return dayPlans.reduce((demand, dayPlan) => {
+        dayPlan.slots.forEach(slot => {
+            if (!slot.active || !slot.category) return;
+
+            demand.totalDemand[slot.category]++;
+            demand.totalDemand.work++;
+
+            if (slot.fulfilledByManual) demand.fulfilledByManual++;
+            if (slot.fulfilledByRequired) demand.fulfilledByRequired++;
+            if (slot.fulfilledByNonAuto) {
+                demand.fulfilledByNonAuto++;
+                return;
+            }
+
+            demand[slot.category]++;
+            demand.work++;
+
+            if (!slot.assigned) {
+                demand.remainingAutoDemand[slot.category]++;
+                demand.remainingAutoDemand.work++;
+            }
+        });
+        return demand;
+    }, {
+        early: 0,
+        late: 0,
+        night: 0,
+        work: 0,
+        totalDemand: { early: 0, late: 0, night: 0, work: 0 },
+        remainingAutoDemand: { early: 0, late: 0, night: 0, work: 0 },
+        fulfilledByManual: 0,
+        fulfilledByRequired: 0,
+        fulfilledByNonAuto: 0
+    });
+
+}
+
+function getTargetWorkTotal(context) {
+
+    return context.staffStates.reduce((total, state) => {
+        return total + Math.max(0, context.days - state.targetRestDays);
+    }, 0);
+
+}
+
+function getOptionalSlots(dayPlans) {
+
+    return dayPlans.flatMap(dayPlan => dayPlan.slots.filter(slot => slot.optional));
+
+}
+
+function selectOptionalSlots(context, dayPlans, optionalNeeded) {
+
+    const available = getOptionalSlots(dayPlans).filter(slot => !slot.active && !slot.assigned);
+
+    if (optionalNeeded <= 0) return [];
+
+    const selected = available
+        .slice()
+        .sort((a, b) => scoreOptionalSlotDay(context, a.day) - scoreOptionalSlotDay(context, b.day))
+        .slice(0, Math.min(optionalNeeded, available.length));
+
+    selected.forEach(slot => {
+        slot.active = true;
+    });
+
+    return selected;
+
+}
+
+function scoreOptionalSlotDay(context, day) {
+
+    let score = 0;
+    if (day <= 1 || day >= context.days - 2) score += 8;
+
+    context.staffStates.forEach(state => {
+        for (let offset = -1; offset <= 1; offset++) {
+            const targetDay = day + offset;
+            if (targetDay < 0 || targetDay >= context.days) continue;
+            if (isRequiredAutoCell(state.cells[targetDay])) score += Math.abs(offset) === 0 ? 10 : 4;
+        }
+
+        const previousRest = day > 0 && isRestShift(state.shifts[day - 1]);
+        const nextRest = day + 1 < context.days && isRestShift(state.shifts[day + 1]);
+        if (previousRest || nextRest) score += 2;
+    });
+
+    return score;
+
+}
+
+function createMonthlyTargets(context, demand) {
+
+    const targets = new Map();
+    const targetValues = {
+        early: distributeMonthlyTarget(context.staffStates, demand.early, state => state.counts.early),
+        late: distributeMonthlyTarget(context.staffStates, demand.late, state => state.counts.late),
+        night: distributeMonthlyTarget(context.staffStates, demand.night, state => state.counts.night),
+        work: distributeMonthlyTarget(context.staffStates, demand.work, state => countWorkDays(state))
+    };
+
+    context.staffStates.forEach(state => {
+        targets.set(state.staff.id, {
+            staffId: state.staff.id,
+            rest: state.targetRestDays,
+            early: targetValues.early.get(state.staff.id) || 0,
+            late: targetValues.late.get(state.staff.id) || 0,
+            night: targetValues.night.get(state.staff.id) || 0,
+            work: targetValues.work.get(state.staff.id) || 0,
+            required: { early: 0, late: 0, night: 0, work: 0, rest: 0 },
+            remaining: { early: 0, late: 0, night: 0, work: 0, rest: state.targetRestDays }
+        });
+    });
+
+    refreshMonthlyTargetRemaining(context, targets);
+    return targets;
+
+}
+
+function distributeMonthlyTarget(states, total, currentValue) {
+
+    const result = new Map();
+    if (states.length === 0) return result;
+
+    const base = Math.floor(total / states.length);
+    let extra = total % states.length;
+    const ordered = states
+        .slice()
+        .sort((a, b) => {
+            if (a.targetRestDays !== b.targetRestDays) return a.targetRestDays - b.targetRestDays;
+            const currentDiff = currentValue(a) - currentValue(b);
+            if (currentDiff !== 0) return currentDiff;
+            return a.staff.id - b.staff.id;
+        });
+
+    ordered.forEach(state => {
+        const value = base + (extra > 0 ? 1 : 0);
+        result.set(state.staff.id, value);
+        if (extra > 0) extra--;
+    });
+
+    return result;
+
+}
+
+function refreshMonthlyTargetRemaining(context, targets) {
+
+    context.staffStates.forEach(state => {
+        const target = targets.get(state.staff.id);
+        if (!target) return;
+
+        target.remaining.early = target.early - state.counts.early;
+        target.remaining.late = target.late - state.counts.late;
+        target.remaining.night = target.night - state.counts.night;
+        target.remaining.work = target.work - countWorkDays(state);
+        target.remaining.rest = target.rest - state.counts.rest;
+    });
+
+}
+
+function placeRequiredSlots(context, dayPlans) {
+
+    repairRequiredShiftPairs(context);
+    syncAssignedSlotsFromContext(context, dayPlans);
+
+}
+
+function syncAssignedSlotsFromContext(context, dayPlans, targets = null) {
+
+    dayPlans.forEach(dayPlan => {
+        dayPlan.slots.forEach(slot => {
+            const state = context.staffStates.find(candidate => candidate.shifts[slot.day] === slot.shift);
+            if (!state) {
+                if (!slot.fulfilledByNonAuto) {
+                    slot.assigned = false;
+                    slot.assignedState = null;
+                    slot.assignedStaffId = null;
+                    slot.assignedAutoTarget = false;
+                    slot.fulfilledByRequired = false;
+                }
+                return;
+            }
+
+            markSlotAssigned(slot, {
+                state,
+                staffId: state.staff.id,
+                autoTarget: true,
+                manual: state.fixed[slot.day],
+                required: isRequiredAutoCell(state.cells[slot.day]),
+                nonAuto: false
+            });
+
+            if (state && isRequiredAutoCell(state.cells[slot.day])) {
+                slot.required = true;
+            }
+        });
+
+        context.staffStates.forEach(state => {
+            if (state.shifts[dayPlan.day] === REST_SHIFT && isRequiredAutoCell(state.cells[dayPlan.day])) {
+                if (targets) {
+                    const target = targets.get(state.staff.id);
+                    if (target) target.required.rest++;
+                }
+            }
+        });
+    });
+
+    context.staffStates.forEach(state => {
+        if (!targets) return;
+        const target = targets.get(state.staff.id);
+        if (!target) return;
+
+        target.required.early = state.counts.early;
+        target.required.late = state.counts.late;
+        target.required.night = state.counts.night;
+        target.required.work = countWorkDays(state);
+    });
+
+}
+
+function placeRegularSlots(context, dayPlans, targets) {
+
+    context.v2BacktrackStats = {
+        attempts: 0,
+        successes: 0,
+        changes: []
+    };
+
+    let slot = selectNextRegularSlot(context, dayPlans);
+    while (slot) {
+        if (hasShiftOnDay(context, slot.day, slot.shift)) {
+            syncAssignedSlotsFromContext(context, dayPlans, targets);
+            slot = selectNextRegularSlot(context, dayPlans);
+            continue;
+        }
+
+        const eligibleCount = countEligibleStaffForSlot(context, slot);
+        const state = chooseStaffForSlot(context, slot, targets, dayPlans, eligibleCount);
+        if (state) {
+            applySlotAssignment(context, state, slot, targets);
+        } else if (eligibleCount === 0 && tryResolveZeroCandidateSlot(context, slot, dayPlans, targets)) {
+            syncAssignedSlotsFromContext(context, dayPlans, targets);
+        } else {
+            slot.unfilled = true;
+        }
+
+        slot = selectNextRegularSlot(context, dayPlans);
+    }
+
+}
+
+function placeDailyAssignmentSets(context, dayPlans, targets) {
+
+    context.v2DailySetStats = {
+        daysWithoutCandidates: [],
+        lookaheadExcluded: 0,
+        candidateCounts: [],
+        assignedSlots: 0
+    };
+
+    dayPlans.forEach(dayPlan => {
+        const candidates = createDayAssignmentCandidates(context, dayPlan, targets);
+        context.v2DailySetStats.candidateCounts.push({
+            day: dayPlan.day + 1,
+            candidates: candidates.length
+        });
+
+        if (candidates.length === 0) {
+            const openSlots = getOpenActiveDaySlots(dayPlan).map(slot => slot.shift);
+            if (openSlots.length > 0 || context.staffStates.some(state => state.shifts[dayPlan.day] === "")) {
+                context.v2DailySetStats.daysWithoutCandidates.push({
+                    day: dayPlan.day + 1,
+                    slots: openSlots
+                });
+            }
+            return;
+        }
+
+        if (applyDayAssignmentSet(context, dayPlan, candidates[0], targets)) {
+            context.v2DailySetStats.assignedSlots += candidates[0].assignments.filter(item => isWorkShift(item.shift)).length;
+        }
+    });
+
+    syncAssignedSlotsFromContext(context, dayPlans, targets);
+
+}
+
+function createDayAssignmentCandidates(context, dayPlan, targets) {
+
+    const fixed = buildFixedDayAssignments(context, dayPlan);
+    if (!fixed.valid) return [];
+
+    return enumerateRemainingDayAssignments(context, dayPlan, fixed)
+        .map(candidate => {
+            const score = scoreDayAssignmentCandidate(context, dayPlan, candidate, targets);
+            return { ...candidate, score };
+        })
+        .filter(candidate => Number.isFinite(candidate.score))
+        .sort((a, b) => a.score - b.score)
+        .slice(0, 12);
+
+}
+
+function buildFixedDayAssignments(context, dayPlan) {
+
+    const assignments = new Map();
+    const usedShifts = new Set();
+    let valid = true;
+
+    context.staffStates.forEach(state => {
+        const shift = state.shifts[dayPlan.day] || "";
+        if (!shift) return;
+
+        assignments.set(state.staff.id, shift);
+        if (isWorkShift(shift)) {
+            if (usedShifts.has(shift)) valid = false;
+            usedShifts.add(shift);
+        }
+    });
+
+    dayPlan.slots.forEach(slot => {
+        if (!slot.active || !slot.assigned) return;
+        if (slot.shift && usedShifts.has(slot.shift) && !slot.assignedState) return;
+        if (slot.assignedState && assignments.get(slot.assignedState.staff.id) !== slot.shift) {
+            valid = false;
+        }
+    });
+
+    return { valid, assignments, usedShifts };
+
+}
+
+function enumerateRemainingDayAssignments(context, dayPlan, fixed) {
+
+    const openSlots = getOpenActiveDaySlots(dayPlan)
+        .filter(slot => !fixed.usedShifts.has(slot.shift));
+    const openStaff = context.staffStates.filter(state => !fixed.assignments.has(state.staff.id));
+    const restNeeded = openStaff.length - openSlots.length;
+
+    if (restNeeded < 0) return [];
+    if (openStaff.length === 0) return [{ assignments: [] }];
+
+    const roles = [
+        ...openSlots.map(slot => ({ shift: slot.shift, slot })),
+        ...Array.from({ length: restNeeded }, () => ({ shift: REST_SHIFT, slot: null }))
+    ];
+    const candidates = [];
+    const seen = new Set();
+
+    function walk(index, remainingStaff, assignments) {
+        if (index >= roles.length) {
+            const key = assignments
+                .map(item => `${item.state.staff.id}:${item.shift}`)
+                .sort()
+                .join("|");
+            if (!seen.has(key)) {
+                seen.add(key);
+                candidates.push({ day: dayPlan.day, assignments: assignments.slice() });
+            }
+            return;
+        }
+
+        const role = roles[index];
+        remainingStaff.forEach((state, staffIndex) => {
+            if (role.slot && !canAssignShift(context, state, dayPlan.day, role.shift)) return;
+            if (!role.slot && !canAssignShift(context, state, dayPlan.day, REST_SHIFT)) return;
+
+            assignments.push({ state, shift: role.shift, slot: role.slot });
+            const nextStaff = remainingStaff.slice();
+            nextStaff.splice(staffIndex, 1);
+            walk(index + 1, nextStaff, assignments);
+            assignments.pop();
+        });
+    }
+
+    walk(0, openStaff, []);
+    return candidates;
+
+}
+
+function getOpenActiveDaySlots(dayPlan) {
+
+    return dayPlan.slots.filter(slot => slot.active && !slot.assigned);
+
+}
+
+function scoreDayAssignmentCandidate(context, dayPlan, candidate, targets) {
+
+    let score = 0;
+
+    applyTemporaryDayAssignment(context, candidate, () => {
+        const earlyFeasibility = getNextDayEarlyFeasibility(context, dayPlan);
+        if (earlyFeasibility.zero > 0) {
+            score = Infinity;
+            context.v2DailySetStats.lookaheadExcluded += earlyFeasibility.zero;
+            return;
+        }
+
+        if (countThreeConsecutiveRestBlocks(context) > 0) {
+            score = Infinity;
+            return;
+        }
+
+        if (context.staffStates.some(state => {
+            return state.shifts.some((shift, day) => isWorkShift(shift) && getConsecutiveWorkDays(state, day) > AUTO_SHIFT_CONFIG.maxConsecutiveWorkDays);
+        })) {
+            score = Infinity;
+            return;
+        }
+
+        const ranges = getV2CategoryRanges(context);
+        score += Math.max(0, ranges.early - 1) * 220;
+        score += Math.max(0, ranges.late - 1) * 220;
+        score += Math.max(0, ranges.night - 1) * 220;
+        score += Math.max(0, ranges.work - 1) * 160;
+        score += ranges.early * 18 + ranges.late * 18 + ranges.night * 18 + ranges.work * 12;
+
+        candidate.assignments.forEach(item => {
+            const target = targets.get(item.state.staff.id);
+            const category = getShiftBalanceCategory(item.shift);
+
+            if (target && category) {
+                score -= Math.max(0, target.remaining[category]) * 90;
+                score -= Math.max(0, target.remaining.work) * 35;
+                if (target.remaining[category] <= 0) score += 130;
+                if (target.remaining.work <= 0) score += 70;
+            }
+
+            if (target && isRestShift(item.shift)) {
+                score -= Math.max(0, target.remaining.rest) * 55;
+                if (target.remaining.rest <= 0) score += 120;
+            }
+
+            if (isWorkShift(item.shift)) {
+                score += getConsecutiveWorkDays(item.state, dayPlan.day) * 9;
+                score += getProjectedDoubleRestOpportunityPenalty(item.state, dayPlan.day, item.shift) * 18;
+            } else if (!hasConsecutiveRest(item.state)) {
+                const previousRest = dayPlan.day > 0 && isRestShift(item.state.shifts[dayPlan.day - 1]);
+                const nextRest = dayPlan.day + 1 < context.days && isRestShift(item.state.shifts[dayPlan.day + 1]);
+                if (previousRest || nextRest) score -= 22;
+            }
+
+            score += getExplorationBias(context, item.state, dayPlan.day, item.shift);
+        });
+
+        score += earlyFeasibility.one * 80;
+    });
+
+    return score;
+
+}
+
+function applyDayAssignmentSet(context, dayPlan, candidate, targets) {
+
+    for (const item of candidate.assignments) {
+        if (item.slot) {
+            if (!applySlotAssignment(context, item.state, item.slot, targets)) return false;
+        } else {
+            if (!assignShift(item.state, dayPlan.day, REST_SHIFT, true)) return false;
+            refreshMonthlyTargetRemaining(context, targets);
+        }
+    }
+
+    return true;
+
+}
+
+function applyTemporaryDayAssignment(context, candidate, callback) {
+
+    const snapshots = context.staffStates.map(state => ({
+        state,
+        shifts: state.shifts.slice(),
+        counts: { ...state.counts }
+    }));
+
+    candidate.assignments.forEach(item => {
+        const targetDay = item.slot ? item.slot.day : candidate.day;
+        item.state.shifts[targetDay] = item.shift;
+        addShiftToCounts(item.state.counts, item.shift);
+        if (isWeekend(context, targetDay) && isWorkShift(item.shift)) {
+            item.state.counts.weekendWork++;
+        }
+    });
+
+    try {
+        callback();
+    } finally {
+        snapshots.forEach(snapshot => {
+            snapshot.state.shifts = snapshot.shifts;
+            snapshot.state.counts = snapshot.counts;
+        });
+    }
+
+}
+
+function getNextDayEarlyFeasibility(context, dayPlan) {
+
+    const nextDayPlan = context.v2DayPlans && context.v2DayPlans[dayPlan.day + 1];
+    if (!nextDayPlan) return { zero: 0, one: 0 };
+
+    return nextDayPlan.slots
+        .filter(slot => slot.active && !slot.assigned && isEarlyShift(slot.shift))
+        .reduce((result, slot) => {
+            const count = context.staffStates.filter(state => {
+                if (state.shifts[slot.day] !== "") return false;
+                if (isRequiredAutoCell(state.cells[slot.day])) return false;
+                return canAssignShift(context, state, slot.day, slot.shift);
+            }).length;
+
+            if (count === 0) result.zero++;
+            if (count === 1) result.one++;
+            return result;
+        }, { zero: 0, one: 0 });
+
+}
+
+function tryResolveZeroCandidateSlot(context, targetSlot, dayPlans, targets) {
+
+    const stats = context.v2BacktrackStats;
+    if (stats) stats.attempts++;
+
+    const candidates = collectDepthOneBacktrackCandidates(context, targetSlot, dayPlans, targets)
+        .sort((a, b) => a.score - b.score)
+        .slice(0, 12);
+
+    for (const candidate of candidates) {
+        if (applyDepthOneBacktrackCandidate(context, targetSlot, candidate, dayPlans, targets)) {
+            if (stats) {
+                stats.successes++;
+                stats.changes.push({
+                    targetDay: targetSlot.day + 1,
+                    targetShift: targetSlot.shift,
+                    movedDay: candidate.sourceSlot.day + 1,
+                    movedShift: candidate.sourceSlot.shift,
+                    from: candidate.fromState.staff.name,
+                    to: candidate.toState.staff.name
+                });
+            }
+            return true;
+        }
+    }
+
+    return false;
+
+}
+
+function collectDepthOneBacktrackCandidates(context, targetSlot, dayPlans, targets) {
+
+    const candidateDays = [targetSlot.day, targetSlot.day - 1, targetSlot.day + 1]
+        .filter(day => day >= 0 && day < context.days);
+    const seen = new Set();
+    const candidates = [];
+
+    candidateDays.forEach(day => {
+        const dayPlan = dayPlans[day];
+        if (!dayPlan) return;
+
+        dayPlan.slots.forEach(sourceSlot => {
+            if (!canUseSlotForDepthOneBacktrack(sourceSlot)) return;
+
+            const fromState = sourceSlot.assignedState;
+            if (!fromState) return;
+
+            context.staffStates.forEach(toState => {
+                if (toState === fromState) return;
+                const key = `${sourceSlot.day}:${sourceSlot.shift}:${fromState.staff.id}:${toState.staff.id}`;
+                if (seen.has(key)) return;
+                seen.add(key);
+
+                if (!canMoveSlotAssignment(context, sourceSlot, fromState, toState)) return;
+
+                const score = scoreDepthOneBacktrackCandidate(context, targetSlot, sourceSlot, fromState, toState, targets);
+                candidates.push({ sourceSlot, fromState, toState, score });
+            });
+        });
+    });
+
+    return candidates;
+
+}
+
+function canUseSlotForDepthOneBacktrack(slot) {
+
+    if (!slot || !slot.active || !slot.assignedState) return false;
+    if (slot.required || slot.fulfilledByRequired || slot.fulfilledByManual || slot.fulfilledByNonAuto) return false;
+    if (!isWorkShift(slot.shift)) return false;
+    return true;
+
+}
+
+function canMoveSlotAssignment(context, sourceSlot, fromState, toState) {
+
+    if (fromState.fixed[sourceSlot.day] || toState.fixed[sourceSlot.day]) return false;
+    if (isRequiredAutoCell(fromState.cells[sourceSlot.day]) || isRequiredAutoCell(toState.cells[sourceSlot.day])) return false;
+    if (toState.shifts[sourceSlot.day] !== "") return false;
+
+    const original = fromState.shifts[sourceSlot.day];
+    fromState.shifts[sourceSlot.day] = "";
+    removeShiftFromCounts(fromState.counts, original);
+    if (context && isWeekend(context, sourceSlot.day) && isWorkShift(original)) {
+        fromState.counts.weekendWork--;
+    }
+
+    const canMove = canAssignShift(context, toState, sourceSlot.day, sourceSlot.shift);
+
+    if (context && isWeekend(context, sourceSlot.day) && isWorkShift(original)) {
+        fromState.counts.weekendWork++;
+    }
+    addShiftToCounts(fromState.counts, original);
+    fromState.shifts[sourceSlot.day] = original;
+
+    return canMove;
+
+}
+
+function scoreDepthOneBacktrackCandidate(context, targetSlot, sourceSlot, fromState, toState, targets) {
+
+    let score = 0;
+    const beforeRanges = getV2CategoryRanges(context);
+
+    temporarilyMoveSlot(context, sourceSlot, fromState, toState, () => {
+        const targetEligible = countEligibleStaffForSlot(context, targetSlot);
+        if (targetEligible === 0) score += 10000;
+
+        const afterRanges = getV2CategoryRanges(context);
+        score += Math.max(0, afterRanges.early - beforeRanges.early) * 50;
+        score += Math.max(0, afterRanges.late - beforeRanges.late) * 50;
+        score += Math.max(0, afterRanges.night - beforeRanges.night) * 50;
+        score += Math.max(0, afterRanges.work - beforeRanges.work) * 45;
+
+        if (targetSlot.shift === LATE_SHIFT) {
+            const target = targets.get(toState.staff.id);
+            score -= Math.max(0, target ? target.remaining.late : 0) * 12;
+        }
+    });
+
+    score += Math.abs(sourceSlot.day - targetSlot.day) * 4;
+    if (sourceSlot.optional) score -= 4;
+    return score;
+
+}
+
+function applyDepthOneBacktrackCandidate(context, targetSlot, candidate, dayPlans, targets) {
+
+    moveSlotAssignment(context, candidate.sourceSlot, candidate.fromState, candidate.toState);
+
+    const targetState = chooseStaffForSlot(context, targetSlot, targets, dayPlans, countEligibleStaffForSlot(context, targetSlot));
+    if (!targetState || !applySlotAssignment(context, targetState, targetSlot, targets)) {
+        moveSlotAssignment(context, candidate.sourceSlot, candidate.toState, candidate.fromState);
+        return false;
+    }
+
+    refreshMonthlyTargetRemaining(context, targets);
+    if (validateDepthOneBacktrackResult(context)) {
+        return true;
+    }
+
+    clearSlotAssignment(context, targetSlot, targetState);
+    moveSlotAssignment(context, candidate.sourceSlot, candidate.toState, candidate.fromState);
+    refreshMonthlyTargetRemaining(context, targets);
+    return false;
+
+}
+
+function clearSlotAssignment(context, slot, state) {
+
+    const shift = slot.shift;
+    removeShiftFromCounts(state.counts, shift);
+    if (context && isWeekend(context, slot.day) && isWorkShift(shift)) {
+        state.counts.weekendWork--;
+    }
+
+    state.shifts[slot.day] = "";
+    slot.assigned = false;
+    slot.assignedState = null;
+    slot.assignedStaffId = null;
+    slot.assignedAutoTarget = false;
+
+}
+
+function temporarilyMoveSlot(context, sourceSlot, fromState, toState, callback) {
+
+    moveSlotAssignment(context, sourceSlot, fromState, toState);
+    try {
+        callback();
+    } finally {
+        moveSlotAssignment(context, sourceSlot, toState, fromState);
+    }
+
+}
+
+function moveSlotAssignment(context, slot, fromState, toState) {
+
+    const shift = slot.shift;
+    removeShiftFromCounts(fromState.counts, shift);
+    if (context && isWeekend(context, slot.day) && isWorkShift(shift)) {
+        fromState.counts.weekendWork--;
+    }
+    fromState.shifts[slot.day] = "";
+
+    toState.shifts[slot.day] = shift;
+    addShiftToCounts(toState.counts, shift);
+    if (context && isWeekend(context, slot.day) && isWorkShift(shift)) {
+        toState.counts.weekendWork++;
+    }
+
+    slot.assignedState = toState;
+    slot.assignedStaffId = toState.staff.id;
+    slot.assignedAutoTarget = true;
+    slot.assigned = true;
+
+}
+
+function validateDepthOneBacktrackResult(context) {
+
+    if (countAbsoluteViolations(context) !== 0) return false;
+    if (countThreeConsecutiveRestBlocks(context) !== 0) return false;
+    return !context.staffStates.some(state => {
+        return state.shifts.some((shift, day) => {
+            return isWorkShift(shift) && getConsecutiveWorkDays(state, day) > AUTO_SHIFT_CONFIG.maxConsecutiveWorkDays;
+        });
+    });
+
+}
+
+function getV2CategoryRanges(context) {
+
+    return {
+        early: getRange(context.staffStates.map(state => state.counts.early)),
+        late: getRange(context.staffStates.map(state => state.counts.late)),
+        night: getRange(context.staffStates.map(state => state.counts.night)),
+        work: getRange(context.staffStates.map(countWorkDays))
+    };
+
+}
+
+function selectNextRegularSlot(context, dayPlans) {
+
+    return getUnassignedActiveSlots(dayPlans)
+        .sort((a, b) => compareSlotDifficulty(context, a, b))[0] || null;
+
+}
+
+function getUnassignedActiveSlots(dayPlans) {
+
+    return dayPlans
+        .flatMap(dayPlan => dayPlan.slots)
+        .filter(slot => slot.active && !slot.assignedState && !slot.unfilled);
+
+}
+
+function compareSlotDifficulty(context, a, b) {
+
+    const aEligible = countEligibleStaffForSlot(context, a);
+    const bEligible = countEligibleStaffForSlot(context, b);
+    if (aEligible !== bEligible) return aEligible - bEligible;
+
+    const aWeight = getV2SlotDifficulty(context, a);
+    const bWeight = getV2SlotDifficulty(context, b);
+    if (aWeight !== bWeight) return bWeight - aWeight;
+
+    const aEdge = getMonthEdgeDistance(context, a.day);
+    const bEdge = getMonthEdgeDistance(context, b.day);
+    if (aEdge !== bEdge) return aEdge - bEdge;
+
+    return a.day - b.day;
+
+}
+
+function countEligibleStaffForSlot(context, slot) {
+
+    if (!slot.active || slot.assignedState) return 0;
+    if (hasShiftOnDay(context, slot.day, slot.shift)) return 0;
+
+    return context.staffStates.filter(state => {
+        if (isRequiredAutoCell(state.cells[slot.day])) return false;
+        return canAssignShift(context, state, slot.day, slot.shift);
+    }).length;
+
+}
+
+function getMonthEdgeDistance(context, day) {
+
+    return Math.min(day, context.days - 1 - day);
+
+}
+
+function getV2SameDaySlotPriority(shift) {
+
+    if (shift === LATE_SHIFT) return 1;
+    if (isNightShift(shift)) return 2;
+    if (isEarlyShift(shift)) return 3;
+    return 4;
+
+}
+
+function getV2SlotDifficulty(context, slot) {
+
+    let weight = 0;
+    if (!slot.active) weight -= 1000;
+    if (slot.required) weight += 100;
+    if (slot.optional) weight -= 15;
+    if (slot.shift === NIGHT2_SHIFT) weight += 60;
+    if (slot.shift === EARLY2_SHIFT) weight += 50;
+    if (slot.shift === NIGHT1_SHIFT) weight += 35;
+    if (slot.shift === EARLY1_SHIFT) weight += 20;
+    if (isWeekend(context, slot.day)) weight += 5;
+    return weight;
+
+}
+
+function chooseStaffForSlot(context, slot, targets, dayPlans = null, eligibleCount = null) {
+
+    const candidates = context.staffStates
+        .filter(state => !isRequiredAutoCell(state.cells[slot.day]))
+        .filter(state => canAssignShift(context, state, slot.day, slot.shift))
+        .sort((a, b) => scoreSlotCandidate(context, a, slot, targets, dayPlans, eligibleCount) - scoreSlotCandidate(context, b, slot, targets, dayPlans, eligibleCount));
+
+    return candidates[0] || null;
+
+}
+
+function scoreSlotCandidate(context, state, slot, targets, dayPlans = null, eligibleCount = null) {
+
+    const target = targets.get(state.staff.id);
+    const category = slot.category;
+    let score = 0;
+
+    if (target && category && eligibleCount !== 1) {
+        score -= Math.max(0, target.remaining[category]) * 80;
+        score -= Math.max(0, target.remaining.work) * 30;
+        if (target.remaining[category] <= 0) score += 120;
+        if (target.remaining.work <= 0) score += 60;
+    }
+
+    score += getProjectedSlotCategoryRangePenalty(context, state, slot) * 35;
+    score += getProjectedSlotWorkRangePenalty(context, state, slot) * 24;
+    score += getConsecutiveWorkDaysIfAssigned(state, slot.day, slot.shift) * 8;
+    score += getProjectedRestTargetPenalty(state, slot.shift) * 12;
+    score += getProjectedDoubleRestOpportunityPenalty(state, slot.day, slot.shift) * 20;
+    score += getSlotLookaheadDeadEndPenalty(context, state, slot, dayPlans) * 200;
+    score += getExplorationBias(context, state, slot.day, slot.shift);
+
+    return score;
+
+}
+
+function getSlotLookaheadDeadEndPenalty(context, state, slot, dayPlans) {
+
+    if (!dayPlans) return 0;
+
+    const originalShift = state.shifts[slot.day];
+    const originalCounts = { ...state.counts };
+    state.shifts[slot.day] = slot.shift;
+    addShiftToCounts(state.counts, slot.shift);
+
+    let penalty = 0;
+    getUnassignedActiveSlots(dayPlans).forEach(otherSlot => {
+        if (otherSlot === slot) return;
+        if (Math.abs(otherSlot.day - slot.day) > 1) return;
+        if (hasShiftOnDay(context, otherSlot.day, otherSlot.shift)) return;
+
+        const candidates = context.staffStates.filter(candidate => {
+            if (candidate === state && candidate.shifts[otherSlot.day] !== "") return false;
+            if (isRequiredAutoCell(candidate.cells[otherSlot.day])) return false;
+            return canAssignShift(context, candidate, otherSlot.day, otherSlot.shift);
+        });
+
+        if (candidates.length === 0) penalty += 1;
+    });
+
+    state.shifts[slot.day] = originalShift;
+    state.counts = originalCounts;
+    return penalty;
+
+}
+
+function getProjectedSlotCategoryRangePenalty(context, state, slot) {
+
+    const category = slot.category;
+    if (!category) return 0;
+
+    const values = context.staffStates.map(candidate => {
+        return candidate.counts[category] + (candidate === state ? 1 : 0);
+    });
+
+    return Math.max(0, getRange(values) - 1);
+
+}
+
+function getProjectedSlotWorkRangePenalty(context, state, slot) {
+
+    if (!isWorkShift(slot.shift)) return 0;
+
+    const values = context.staffStates.map(candidate => {
+        return countWorkDays(candidate) + (candidate === state ? 1 : 0);
+    });
+
+    return Math.max(0, getRange(values) - 1);
+
+}
+
+function getProjectedDoubleRestOpportunityPenalty(state, day, shift) {
+
+    if (!isWorkShift(shift)) return 0;
+    if (hasConsecutiveRest(state)) return 0;
+
+    const previousIsRest = day > 0 && isRestShift(state.shifts[day - 1]);
+    const nextIsRest = day + 1 < state.shifts.length && isRestShift(state.shifts[day + 1]);
+    return previousIsRest || nextIsRest ? 1 : 0;
+
+}
+
+function applySlotAssignment(context, state, slot, targets) {
+
+    if (!assignShift(state, slot.day, slot.shift, true)) return false;
+
+    markSlotAssigned(slot, {
+        state,
+        staffId: state.staff.id,
+        autoTarget: true,
+        manual: false,
+        required: isRequiredAutoCell(state.cells[slot.day]),
+        nonAuto: false
+    });
+    refreshMonthlyTargetRemaining(context, targets);
+    return true;
+
+}
+
+function fillV2RestCells(context, targets) {
+
+    context.staffStates.forEach(state => {
+        for (let day = 0; day < context.days; day++) {
+            if (state.shifts[day] !== "") continue;
+            if (!canAssignShift(context, state, day, REST_SHIFT)) continue;
+
+            const target = targets.get(state.staff.id);
+            const maxRest = target ? Math.min(AUTO_SHIFT_CONFIG.maxRestDays, Math.max(target.rest, AUTO_SHIFT_CONFIG.minRestDays)) : AUTO_SHIFT_CONFIG.maxRestDays;
+            if (countRestDays(state) >= maxRest) continue;
+
+            assignShift(state, day, REST_SHIFT, true);
+            refreshMonthlyTargetRemaining(context, targets);
+        }
+    });
 
 }
 
