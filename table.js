@@ -909,6 +909,7 @@ function getOpenActiveDaySlots(dayPlan) {
 function scoreDayAssignmentCandidate(context, dayPlan, candidate, targets) {
 
     let score = 0;
+    const recentFairnessBefore = getRecentFairnessSnapshot(context);
 
     applyTemporaryDayAssignment(context, candidate, () => {
         const earlyFeasibility = getNextDayEarlyFeasibility(context, dayPlan);
@@ -931,13 +932,15 @@ function scoreDayAssignmentCandidate(context, dayPlan, candidate, targets) {
         }
 
         const ranges = getV2CategoryRanges(context);
-        score += Math.max(0, ranges.early - 1) * 220;
+        score += Math.max(0, ranges.early - 1) * 1200;
         score += Math.max(0, ranges.late - 1) * 340;
         score += Math.max(0, ranges.night - 1) * 220;
         score += Math.max(0, ranges.work - 1) * 160;
-        score += ranges.early * 18 + ranges.late * 32 + ranges.night * 18 + ranges.work * 12;
+        score += ranges.early * 40 + ranges.late * 32 + ranges.night * 18 + ranges.work * 12;
         score += countMissingDoubleRest(context) * 320;
-        score += getProjectedTargetFeasibilityPenalty(context, dayPlan, targets);
+        const targetFeasibilityPenalty = getProjectedTargetFeasibilityPenalty(context, dayPlan, targets);
+        score += targetFeasibilityPenalty;
+        const recentFairnessMultiplier = getRecentFairnessCandidateMultiplier(context, ranges, targetFeasibilityPenalty);
 
         candidate.assignments.forEach(item => {
             const target = targets.get(item.state.staff.id);
@@ -967,9 +970,9 @@ function scoreDayAssignmentCandidate(context, dayPlan, candidate, targets) {
             }
 
             score += getExplorationBias(context, item.state, dayPlan.day, item.shift);
-            score += getRecentFairnessAssignmentPenalty(context, item);
         });
 
+        score += getRecentFairnessCandidatePenalty(context, candidate, recentFairnessBefore, recentFairnessMultiplier);
         score += earlyFeasibility.one * 80;
     });
 
@@ -1027,6 +1030,125 @@ function getRecentFairnessAssignmentPenalty(context, item) {
 
 }
 
+function getRecentFairnessCandidateMultiplier(context, ranges, targetFeasibilityPenalty = 0) {
+
+    const categoryOutOfRange = ranges.early > 1 || ranges.late > 1 || ranges.night > 1 || ranges.work > 1;
+    const restOutOfRange = context.staffStates.some(state => countRestDays(state) > AUTO_SHIFT_CONFIG.maxRestDays);
+    const targetFeasibilityOutOfRange = targetFeasibilityPenalty > 0;
+
+    return categoryOutOfRange || restOutOfRange || targetFeasibilityOutOfRange ? 0 : 1;
+
+}
+
+function getRecentFairnessCandidatePenalty(context, candidate, beforeSnapshot, multiplier = 1) {
+
+    const keys = getRecentFairnessKeysForCandidate(context, candidate);
+    if (keys.length === 0) return 0;
+
+    return keys.reduce((score, key) => {
+        const values = getRecentFairnessValues(context, key);
+        if (values.length <= 1) return score;
+
+        const afterRange = getRange(values);
+        const before = beforeSnapshot[key] || { range: 0, values: [] };
+        const beforeRange = before.range || 0;
+        const delta = afterRange - beforeRange;
+        const weight = getRecentFairnessAssignmentWeight(key);
+
+        if (key === "weekendWork") {
+            return score + getWeekendFairnessSetPenalty(context, candidate, before, values, multiplier);
+        }
+
+        if (delta > 0) {
+            score += delta * weight * 5 * multiplier;
+        } else if (delta < 0) {
+            score += delta * weight * 4 * multiplier;
+        }
+
+        const min = Math.min(...values);
+        const affectedStates = getRecentFairnessAffectedStates(context, candidate, key);
+        affectedStates.forEach(state => {
+            const index = context.staffStates.indexOf(state);
+            if (index < 0) return;
+            score += Math.max(0, values[index] - min) * weight * multiplier;
+        });
+
+        return score;
+    }, 0);
+
+}
+
+function getWeekendFairnessSetPenalty(context, candidate, before, afterValues, multiplier = 1) {
+
+    const beforeValues = before.values || [];
+    if (beforeValues.length <= 1 || afterValues.length <= 1) return 0;
+
+    const beforeRange = before.range || 0;
+    const afterRange = getRange(afterValues);
+    const rangeDelta = afterRange - beforeRange;
+    const weight = getRecentFairnessAssignmentWeight("weekendWork");
+    let score = 0;
+
+    // 土日は1日の勤務者セット全体で、累計rangeが縮む配置を優先する。
+    if (rangeDelta > 0) {
+        score += rangeDelta * weight * 20 * multiplier;
+    } else if (rangeDelta < 0) {
+        score += rangeDelta * weight * 2 * multiplier;
+    }
+
+    const minBefore = Math.min(...beforeValues);
+    const workerStates = [];
+    const restStates = [];
+
+    candidate.assignments.forEach(item => {
+        const day = item.slot ? item.slot.day : candidate.day;
+        if (!isWeekend(context, day)) return;
+        if (isWorkShift(item.shift)) {
+            workerStates.push(item.state);
+        } else if (isRestShift(item.shift)) {
+            restStates.push(item.state);
+        }
+    });
+
+    workerStates.forEach(state => {
+        const index = context.staffStates.indexOf(state);
+        if (index < 0) return;
+        score += Math.max(0, beforeValues[index] - minBefore) * weight * 3 * multiplier;
+    });
+
+    restStates.forEach(state => {
+        const index = context.staffStates.indexOf(state);
+        if (index < 0) return;
+        score -= Math.max(0, beforeValues[index] - minBefore) * weight * 2 * multiplier;
+    });
+
+    return score;
+
+}
+
+function getRecentFairnessKeysForCandidate(context, candidate) {
+
+    const keys = new Set();
+    candidate.assignments.forEach(item => {
+        const key = getRecentFairnessKeyForAssignment(context, item);
+        if (key) keys.add(key);
+    });
+    return Array.from(keys);
+
+}
+
+function getRecentFairnessAffectedStates(context, candidate, key) {
+
+    const states = new Set();
+    candidate.assignments.forEach(item => {
+        if (getRecentFairnessKeyForAssignment(context, item) === key) {
+            states.add(item.state);
+        }
+    });
+    return Array.from(states);
+
+}
+
 function getRecentFairnessKeyForAssignment(context, item) {
 
     if (!item || !isWorkShift(item.shift)) return null;
@@ -1039,20 +1161,37 @@ function getRecentFairnessKeyForAssignment(context, item) {
 
 function getRecentFairnessAssignmentWeight(key) {
 
-    if (key === "night2") return 0.09;
-    if (key === "early2") return 0.07;
-    return 0.03;
+    if (key === "night2") return 4;
+    if (key === "early2") return 0;
+    return 30;
+
+}
+
+function getRecentFairnessSnapshot(context) {
+
+    return ["weekendWork", "night2", "early2"].reduce((snapshot, key) => {
+        const values = getRecentFairnessValues(context, key);
+        snapshot[key] = {
+            values,
+            range: getRange(values)
+        };
+        return snapshot;
+    }, {});
 
 }
 
 function getRecentFairnessRange(context, key) {
 
-    const values = context.staffStates.map(state => {
+    return getRange(getRecentFairnessValues(context, key));
+
+}
+
+function getRecentFairnessValues(context, key) {
+
+    return context.staffStates.map(state => {
         const recent = getRecentFairnessCounts(context, state);
         return recent[key] + getCurrentFairnessCount(context, state, key);
     });
-
-    return getRange(values);
 
 }
 
@@ -4414,6 +4553,7 @@ function scoreSetCandidate(context, state, day, shift) {
     let score = scoreCandidate(context, state, day, shift);
     score += getNightSetWeekendBalancePenalty(context, state, day, shift);
     score += getPreviousBlankEarlyPenalty(state, day, shift);
+    score += getRequiredSetCategoryRangePenalty(context, state, shift);
     score += getRecentFairnessProjectedAssignmentPenalty(context, state, day, shift);
 
     const workValues = context.staffStates.map(candidate => {
@@ -4428,23 +4568,49 @@ function scoreSetCandidate(context, state, day, shift) {
 
 }
 
+function getRequiredSetCategoryRangePenalty(context, state, shift) {
+
+    const category = getShiftBalanceCategory(shift);
+    if (!category) return 0;
+
+    const currentValues = context.staffStates.map(candidate => candidate.counts[category]);
+    const projectedValues = context.staffStates.map(candidate => {
+        return candidate.counts[category] + (candidate === state ? 1 : 0);
+    });
+    const currentRange = getRange(currentValues);
+    const projectedRange = getRange(projectedValues);
+
+    return Math.max(0, projectedRange - 1) * 180
+        + Math.max(0, projectedRange - currentRange) * 140;
+
+}
+
 function getRecentFairnessProjectedAssignmentPenalty(context, state, day, shift) {
 
     const key = getRecentFairnessKeyForShift(context, day, shift);
     if (!key) return 0;
 
-    const totals = context.staffStates.map(candidate => {
+    const currentTotals = context.staffStates.map(candidate => {
+        const recent = getRecentFairnessCounts(context, candidate);
+        const current = getCurrentFairnessCount(context, candidate, key);
+        return recent[key] + current;
+    });
+    const projectedTotals = context.staffStates.map(candidate => {
         const recent = getRecentFairnessCounts(context, candidate);
         const current = getCurrentFairnessCount(context, candidate, key);
         return recent[key] + current + (candidate === state ? 1 : 0);
     });
     const targetIndex = context.staffStates.indexOf(state);
-    const min = Math.min(...totals);
-    const range = getRange(totals);
-    const staffAboveMin = targetIndex >= 0 ? Math.max(0, totals[targetIndex] - min) : 0;
+    const min = Math.min(...projectedTotals);
+    const currentRange = getRange(currentTotals);
+    const projectedRange = getRange(projectedTotals);
+    const rangeDelta = projectedRange - currentRange;
+    const staffAboveMin = targetIndex >= 0 ? Math.max(0, projectedTotals[targetIndex] - min) : 0;
+    const weight = getRecentFairnessSetWeight(key);
 
-    return staffAboveMin * getRecentFairnessSetWeight(key)
-        + Math.max(0, range - 1) * getRecentFairnessSetWeight(key);
+    return staffAboveMin * weight
+        + Math.max(0, rangeDelta) * weight * 5
+        - Math.max(0, -rangeDelta) * weight * 4;
 
 }
 
@@ -4460,9 +4626,9 @@ function getRecentFairnessKeyForShift(context, day, shift) {
 
 function getRecentFairnessSetWeight(key) {
 
-    if (key === "night2") return 0.09;
-    if (key === "early2") return 0.07;
-    return 0.03;
+    if (key === "night2") return 10;
+    if (key === "early2") return 0;
+    return 20;
 
 }
 
