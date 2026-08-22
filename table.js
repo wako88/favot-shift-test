@@ -5367,7 +5367,6 @@ function addImbalanceWarnings(context, warnings) {
         { key: "early", label: "早勤務回数" },
         { key: "late", label: "遅勤務回数" },
         { key: "night", label: "夜勤務回数" },
-        { key: "weekendWork", label: "土日勤務回数" },
         { key: "work", label: "総勤務回数", value: countWorkDays }
     ].forEach(item => {
         const values = context.staffStates.map(state => item.value ? item.value(state) : state.counts[item.key]);
@@ -5380,6 +5379,48 @@ function addImbalanceWarnings(context, warnings) {
             warnings.push(`⚠ ${item.label}に大きな偏りがあります`);
         }
     });
+
+    addRecentFairnessImbalanceWarnings(context, warnings);
+
+}
+
+function addRecentFairnessImbalanceWarnings(context, warnings) {
+
+    if (!context || !context.recentFairness) return;
+
+    [
+        { key: "weekendWork", label: "土日勤務回数" },
+        { key: "night2", label: "夜②回数" },
+        { key: "early2", label: "早②回数" }
+    ].forEach(item => {
+        const values = context.staffStates.map(state => {
+            const recent = getRecentFairnessCounts(context, state);
+            return recent[item.key] + getCurrentFairnessCount(context, state, item.key);
+        });
+
+        if (values.length <= 1) return;
+
+        const max = Math.max(...values);
+        const min = Math.min(...values);
+
+        if (max - min >= getRecentFairnessWarningThreshold()) {
+            warnings.push(`⚠ ${getRecentFairnessWarningPeriodLabel(context)}で${item.label}に偏りがあります`);
+        }
+    });
+
+}
+
+function getRecentFairnessWarningThreshold() {
+
+    return AUTO_SHIFT_CONFIG.largeImbalanceThreshold;
+
+}
+
+function getRecentFairnessWarningPeriodLabel(context) {
+
+    return context.recentFairness.monthsLoaded >= 3
+        ? "直近3か月＋当月累計"
+        : "参照可能期間＋当月累計";
 
 }
 
