@@ -325,6 +325,7 @@ function buildAutoShiftPlanLegacy(context) {
 function buildAutoShiftPlanV2Core(context) {
 
     const dayPlans = createMonthlyShiftSlots(context);
+    context.v2DayPlans = dayPlans;
     reflectExistingSlotAssignments(context, dayPlans);
     placeRequiredSlots(context, dayPlans);
 
@@ -334,7 +335,6 @@ function buildAutoShiftPlanV2Core(context) {
     const demand = createMonthlyDemand(context, dayPlans);
     const targets = createMonthlyTargets(context, demand);
 
-    context.v2DayPlans = dayPlans;
     context.v2MonthlyDemand = demand;
     context.v2MonthlyTargets = targets;
     context.v2DemandSummary = {
@@ -509,16 +509,79 @@ function selectOptionalSlots(context, dayPlans, optionalNeeded) {
 
     if (optionalNeeded <= 0) return [];
 
-    const selected = available
-        .slice()
-        .sort((a, b) => scoreOptionalSlotDay(context, a.day) - scoreOptionalSlotDay(context, b.day))
-        .slice(0, Math.min(optionalNeeded, available.length));
+    const selected = selectBestOptionalSlotCombination(context, dayPlans, available, optionalNeeded);
 
     selected.forEach(slot => {
         slot.active = true;
     });
 
     return selected;
+
+}
+
+function selectBestOptionalSlotCombination(context, dayPlans, available, optionalNeeded) {
+
+    const needed = Math.min(optionalNeeded, available.length);
+    if (needed <= 0) return [];
+
+    const combinations = buildOptionalSlotCombinations(available, needed);
+    let best = null;
+
+    combinations.forEach(slots => {
+        const score = scoreOptionalSlotCombination(context, dayPlans, slots);
+        if (!best || score < best.score) {
+            best = { slots, score };
+        }
+    });
+
+    return best ? best.slots : [];
+
+}
+
+function buildOptionalSlotCombinations(available, needed) {
+
+    const result = [];
+
+    function walk(start, selected) {
+        if (selected.length === needed) {
+            result.push(selected.slice());
+            return;
+        }
+
+        for (let index = start; index < available.length; index++) {
+            selected.push(available[index]);
+            walk(index + 1, selected);
+            selected.pop();
+        }
+    }
+
+    walk(0, []);
+    return result;
+
+}
+
+function scoreOptionalSlotCombination(context, dayPlans, slots) {
+
+    const originalActive = slots.map(slot => slot.active);
+    slots.forEach(slot => {
+        slot.active = true;
+    });
+
+    let score = slots.reduce((total, slot) => total + scoreOptionalSlotDay(context, slot.day), 0);
+    const demand = createMonthlyDemand(context, dayPlans);
+    const targets = createMonthlyTargets(context, demand);
+    score += getProjectedTargetFeasibilityPenalty(context, null, targets, 0.7);
+
+    const days = slots.map(slot => slot.day).sort((a, b) => a - b);
+    if (days.length > 1) {
+        const averageGap = (days[days.length - 1] - days[0]) / (days.length - 1);
+        score -= Math.min(averageGap, 14) * 2;
+    }
+
+    slots.forEach((slot, index) => {
+        slot.active = originalActive[index];
+    });
+    return score;
 
 }
 
@@ -708,8 +771,12 @@ function placeDailyAssignmentSets(context, dayPlans, targets) {
     context.v2DailySetStats = {
         daysWithoutCandidates: [],
         lookaheadExcluded: 0,
+        targetFeasibilityPenaltyHits: 0,
         candidateCounts: [],
         assignedSlots: 0
+    };
+    context.v2TargetFeasibilityStats = {
+        penaltyHits: 0
     };
 
     dayPlans.forEach(dayPlan => {
@@ -736,6 +803,7 @@ function placeDailyAssignmentSets(context, dayPlans, targets) {
     });
 
     syncAssignedSlotsFromContext(context, dayPlans, targets);
+    context.v2DailySetStats.targetFeasibilityPenaltyHits = context.v2TargetFeasibilityStats.penaltyHits;
 
 }
 
@@ -751,7 +819,7 @@ function createDayAssignmentCandidates(context, dayPlan, targets) {
         })
         .filter(candidate => Number.isFinite(candidate.score))
         .sort((a, b) => a.score - b.score)
-        .slice(0, 12);
+        .slice(0, 24);
 
 }
 
@@ -864,25 +932,29 @@ function scoreDayAssignmentCandidate(context, dayPlan, candidate, targets) {
 
         const ranges = getV2CategoryRanges(context);
         score += Math.max(0, ranges.early - 1) * 220;
-        score += Math.max(0, ranges.late - 1) * 220;
+        score += Math.max(0, ranges.late - 1) * 340;
         score += Math.max(0, ranges.night - 1) * 220;
         score += Math.max(0, ranges.work - 1) * 160;
-        score += ranges.early * 18 + ranges.late * 18 + ranges.night * 18 + ranges.work * 12;
+        score += ranges.early * 18 + ranges.late * 32 + ranges.night * 18 + ranges.work * 12;
+        score += countMissingDoubleRest(context) * 320;
+        score += getProjectedTargetFeasibilityPenalty(context, dayPlan, targets);
 
         candidate.assignments.forEach(item => {
             const target = targets.get(item.state.staff.id);
             const category = getShiftBalanceCategory(item.shift);
 
             if (target && category) {
-                score -= Math.max(0, target.remaining[category]) * 90;
+                const categoryWeight = category === "late" ? 130 : 90;
+                score -= Math.max(0, target.remaining[category]) * categoryWeight;
                 score -= Math.max(0, target.remaining.work) * 35;
-                if (target.remaining[category] <= 0) score += 130;
+                if (target.remaining[category] <= 0) score += category === "late" ? 190 : 130;
                 if (target.remaining.work <= 0) score += 70;
             }
 
             if (target && isRestShift(item.shift)) {
                 score -= Math.max(0, target.remaining.rest) * 55;
                 if (target.remaining.rest <= 0) score += 120;
+                score += getDailyRestSetPenalty(context, item.state, dayPlan.day);
             }
 
             if (isWorkShift(item.shift)) {
@@ -904,6 +976,74 @@ function scoreDayAssignmentCandidate(context, dayPlan, candidate, targets) {
 
 }
 
+function getProjectedTargetFeasibilityPenalty(context, dayPlan, targets, weight = 1) {
+
+    let penalty = 0;
+    const categories = ["early", "late", "night", "work"];
+    const fromDay = dayPlan ? dayPlan.day + 1 : 0;
+
+    context.staffStates.forEach(state => {
+        const target = targets.get(state.staff.id);
+        if (!target) return;
+
+        categories.forEach(category => {
+            const remainingTarget = getTargetRemainingForCategory(state, target, category);
+            if (remainingTarget <= 0) return;
+
+            const fillableSlots = countRemainingFillableSlotsForCategory(context, state, category, fromDay);
+            const shortage = remainingTarget - fillableSlots;
+            if (shortage <= 0) return;
+
+            penalty += shortage * shortage * getTargetFeasibilityPenaltyWeight(category) * weight;
+            if (context.v2TargetFeasibilityStats) {
+                context.v2TargetFeasibilityStats.penaltyHits++;
+            }
+        });
+    });
+
+    return penalty;
+
+}
+
+function getTargetRemainingForCategory(state, target, category) {
+
+    if (category === "work") {
+        return target.work - countWorkDays(state);
+    }
+
+    return target[category] - state.counts[category];
+
+}
+
+function getTargetFeasibilityPenaltyWeight(category) {
+
+    if (category === "late") return 950;
+    if (category === "work") return 500;
+    return 650;
+
+}
+
+function countRemainingFillableSlotsForCategory(context, state, category, fromDay) {
+
+    if (!context.v2DayPlans) return 0;
+
+    return context.v2DayPlans.reduce((count, dayPlan) => {
+        if (dayPlan.day < fromDay) return count;
+        if (state.shifts[dayPlan.day] !== "") return count;
+
+        const slots = dayPlan.slots.filter(slot => {
+            if (!slot.active || slot.assigned) return false;
+            if (!slot.category) return false;
+            if (category !== "work" && slot.category !== category) return false;
+            if (hasShiftOnDay(context, slot.day, slot.shift)) return false;
+            return canAssignShift(context, state, slot.day, slot.shift);
+        });
+
+        return count + Math.min(1, slots.length);
+    }, 0);
+
+}
+
 function applyDayAssignmentSet(context, dayPlan, candidate, targets) {
 
     for (const item of candidate.assignments) {
@@ -916,6 +1056,63 @@ function applyDayAssignmentSet(context, dayPlan, candidate, targets) {
     }
 
     return true;
+
+}
+
+function getDailyRestSetPenalty(context, state, day) {
+
+    if (!isRestShift(state.shifts[day])) return 0;
+
+    const createsPair = hasAdjacentRest(state, day);
+    const hadPairBefore = hadConsecutiveRestBeforeDayRest(state, day);
+    let penalty = 0;
+
+    if (createsPair && !hadPairBefore) {
+        penalty -= 520;
+        if (hasAdjacentFixedRest(state, day)) penalty -= 80;
+    } else if (createsPair) {
+        penalty += 35;
+    } else if (!hadPairBefore) {
+        penalty += 45;
+    }
+
+    const target = context.v2MonthlyTargets && context.v2MonthlyTargets.get(state.staff.id);
+    if (target && countRestDays(state) > target.rest + 1) {
+        penalty += 90;
+    }
+
+    return penalty;
+
+}
+
+function hasAdjacentRest(state, day) {
+
+    return (day > 0 && isRestShift(state.shifts[day - 1]))
+        || (day + 1 < state.shifts.length && isRestShift(state.shifts[day + 1]));
+
+}
+
+function hasAdjacentFixedRest(state, day) {
+
+    return isFixedRestOnDay(state, day - 1) || isFixedRestOnDay(state, day + 1);
+
+}
+
+function isFixedRestOnDay(state, day) {
+
+    if (day < 0 || day >= state.shifts.length) return false;
+    if (!isRestShift(state.shifts[day])) return false;
+    return state.fixed[day] || isRequiredAutoCell(state.cells[day]);
+
+}
+
+function hadConsecutiveRestBeforeDayRest(state, day) {
+
+    const original = state.shifts[day];
+    state.shifts[day] = "";
+    const hadPair = hasConsecutiveRest(state);
+    state.shifts[day] = original;
+    return hadPair;
 
 }
 
