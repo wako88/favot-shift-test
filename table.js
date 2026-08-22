@@ -967,6 +967,7 @@ function scoreDayAssignmentCandidate(context, dayPlan, candidate, targets) {
             }
 
             score += getExplorationBias(context, item.state, dayPlan.day, item.shift);
+            score += getRecentFairnessAssignmentPenalty(context, item);
         });
 
         score += earlyFeasibility.one * 80;
@@ -1002,6 +1003,73 @@ function getProjectedTargetFeasibilityPenalty(context, dayPlan, targets, weight 
     });
 
     return penalty;
+
+}
+
+function getRecentFairnessAssignmentPenalty(context, item) {
+
+    const key = getRecentFairnessKeyForAssignment(context, item);
+    if (!key) return 0;
+
+    const totals = context.staffStates.map(state => {
+        const recent = getRecentFairnessCounts(context, state);
+        return recent[key] + getCurrentFairnessCount(context, state, key);
+    });
+    const targetIndex = context.staffStates.indexOf(item.state);
+    if (targetIndex < 0) return 0;
+
+    const min = Math.min(...totals);
+    const range = getRange(totals);
+    const staffAboveMin = Math.max(0, totals[targetIndex] - min);
+
+    return staffAboveMin * getRecentFairnessAssignmentWeight(key)
+        + Math.max(0, range - 1) * getRecentFairnessAssignmentWeight(key);
+
+}
+
+function getRecentFairnessKeyForAssignment(context, item) {
+
+    if (!item || !isWorkShift(item.shift)) return null;
+    if (item.shift === NIGHT2_SHIFT) return "night2";
+    if (item.shift === EARLY2_SHIFT) return "early2";
+    if (isWeekend(context, item.slot ? item.slot.day : item.day)) return "weekendWork";
+    return null;
+
+}
+
+function getRecentFairnessAssignmentWeight(key) {
+
+    if (key === "night2") return 0.09;
+    if (key === "early2") return 0.07;
+    return 0.03;
+
+}
+
+function getRecentFairnessRange(context, key) {
+
+    const values = context.staffStates.map(state => {
+        const recent = getRecentFairnessCounts(context, state);
+        return recent[key] + getCurrentFairnessCount(context, state, key);
+    });
+
+    return getRange(values);
+
+}
+
+function getRecentFairnessCounts(context, state) {
+
+    const empty = { weekendWork: 0, night2: 0, early2: 0 };
+    if (!context.recentFairness || !context.recentFairness.byStaffId) return empty;
+    return context.recentFairness.byStaffId[state.staff.id] || empty;
+
+}
+
+function getCurrentFairnessCount(context, state, key) {
+
+    if (key === "weekendWork") return state.counts.weekendWork;
+    if (key === "night2") return countExactShift(state, NIGHT2_SHIFT);
+    if (key === "early2") return state.counts.early2;
+    return 0;
 
 }
 
@@ -1770,13 +1838,120 @@ function createAutoShiftContext(attempt = 0) {
         state.shifts.forEach(shift => addShiftToCounts(state.counts, shift));
     });
 
-    const context = { year, month, days, staffStates, attempt };
+    const context = {
+        year,
+        month,
+        days,
+        staffStates,
+        attempt,
+        recentFairness: createRecentFairness(year, month, staffStates)
+    };
     staffStates.forEach(state => {
         state.context = context;
         refreshAutoCounts(state, context);
     });
 
     return context;
+
+}
+
+function createRecentFairness(year, month, staffStates) {
+
+    const byStaffId = {};
+    staffStates.forEach(state => {
+        byStaffId[state.staff.id] = {
+            weekendWork: 0,
+            night2: 0,
+            early2: 0
+        };
+    });
+
+    const months = getRecentFairnessMonths(year, month);
+    let monthsLoaded = 0;
+
+    months.forEach(monthValue => {
+        const data = typeof loadMonthShiftData === "function"
+            ? loadMonthShiftData(monthValue)
+            : null;
+        if (!data) return;
+
+        const counted = addRecentFairnessMonth(byStaffId, data, monthValue);
+        if (counted) monthsLoaded++;
+    });
+
+    return { byStaffId, monthsLoaded, months };
+
+}
+
+function getRecentFairnessMonths(year, month) {
+
+    const months = [];
+    for (let offset = 3; offset >= 1; offset--) {
+        const date = new Date(year, month - 1 - offset, 1);
+        const value = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
+        months.push(value);
+    }
+    return months;
+
+}
+
+function addRecentFairnessMonth(byStaffId, data, monthValue) {
+
+    const rows = getSavedShiftRowsByStaffId(data);
+    const [year, month] = monthValue.split("-").map(Number);
+    let counted = false;
+
+    Object.keys(byStaffId).forEach(staffId => {
+        const shifts = rows.get(Number(staffId));
+        if (!Array.isArray(shifts)) return;
+
+        shifts.forEach((shift, day) => {
+            if (!shift) return;
+            if (isWeekendByDate(year, month, day) && isWorkShift(shift)) {
+                byStaffId[staffId].weekendWork++;
+            }
+            if (shift === NIGHT2_SHIFT) {
+                byStaffId[staffId].night2++;
+            }
+            if (shift === EARLY2_SHIFT) {
+                byStaffId[staffId].early2++;
+            }
+        });
+        counted = true;
+    });
+
+    return counted;
+
+}
+
+function getSavedShiftRowsByStaffId(data) {
+
+    const rows = new Map();
+
+    if (Array.isArray(data.rows)) {
+        data.rows.forEach(row => {
+            if (!row || !Array.isArray(row.shifts)) return;
+            rows.set(Number(row.staffId), row.shifts);
+        });
+        return rows;
+    }
+
+    if (Array.isArray(data.shifts) && Array.isArray(data.staff)) {
+        data.staff.forEach((staff, index) => {
+            const shifts = data.shifts[index];
+            if (!staff || !Array.isArray(shifts)) return;
+            rows.set(Number(staff.id), shifts);
+        });
+    }
+
+    return rows;
+
+}
+
+function isWeekendByDate(year, month, day) {
+
+    const week = new Date(year, month - 1, day + 1).getDay();
+    return week === 0 || week === 6;
 
 }
 
@@ -4239,6 +4414,7 @@ function scoreSetCandidate(context, state, day, shift) {
     let score = scoreCandidate(context, state, day, shift);
     score += getNightSetWeekendBalancePenalty(context, state, day, shift);
     score += getPreviousBlankEarlyPenalty(state, day, shift);
+    score += getRecentFairnessProjectedAssignmentPenalty(context, state, day, shift);
 
     const workValues = context.staffStates.map(candidate => {
         return countWorkDays(candidate) + (candidate === state && isWorkShift(shift) ? 1 : 0);
@@ -4249,6 +4425,44 @@ function scoreSetCandidate(context, state, day, shift) {
     if (workRange >= 3) score += 80;
 
     return score;
+
+}
+
+function getRecentFairnessProjectedAssignmentPenalty(context, state, day, shift) {
+
+    const key = getRecentFairnessKeyForShift(context, day, shift);
+    if (!key) return 0;
+
+    const totals = context.staffStates.map(candidate => {
+        const recent = getRecentFairnessCounts(context, candidate);
+        const current = getCurrentFairnessCount(context, candidate, key);
+        return recent[key] + current + (candidate === state ? 1 : 0);
+    });
+    const targetIndex = context.staffStates.indexOf(state);
+    const min = Math.min(...totals);
+    const range = getRange(totals);
+    const staffAboveMin = targetIndex >= 0 ? Math.max(0, totals[targetIndex] - min) : 0;
+
+    return staffAboveMin * getRecentFairnessSetWeight(key)
+        + Math.max(0, range - 1) * getRecentFairnessSetWeight(key);
+
+}
+
+function getRecentFairnessKeyForShift(context, day, shift) {
+
+    if (!isWorkShift(shift)) return null;
+    if (shift === NIGHT2_SHIFT) return "night2";
+    if (shift === EARLY2_SHIFT) return "early2";
+    if (isWeekend(context, day)) return "weekendWork";
+    return null;
+
+}
+
+function getRecentFairnessSetWeight(key) {
+
+    if (key === "night2") return 0.09;
+    if (key === "early2") return 0.07;
+    return 0.03;
 
 }
 
@@ -5098,6 +5312,12 @@ function countRestDays(state) {
 function countWorkDays(state) {
 
     return state.shifts.filter(isWorkShift).length;
+
+}
+
+function countExactShift(state, shift) {
+
+    return state.shifts.filter(value => value === shift).length;
 
 }
 
