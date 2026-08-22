@@ -1914,6 +1914,11 @@ function resetCurrentMonthShift() {
     const ok = confirm("この月のシフトをすべて削除します。\n手入力した勤務・希望休も削除されます。\nこの操作は元に戻せません。\nよろしいですか？");
     if (!ok) return;
 
+    if (typeof resetInitialMonthDataIfAvailable === "function" && resetInitialMonthDataIfAvailable(monthSelect.value)) {
+        clearAutoWarnings();
+        return;
+    }
+
     document.querySelectorAll("#shiftBody td[data-shift]").forEach(cell => {
         cell.dataset.shift = "";
         cell.textContent = "";

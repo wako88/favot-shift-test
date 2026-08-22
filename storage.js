@@ -36,6 +36,22 @@ function seedInitialMonthDataIfNeeded(month) {
 
 }
 
+function resetInitialMonthDataIfAvailable(month) {
+
+    const initialData = window.FAVOT_SHIFT_INITIAL_DATA
+        ? window.FAVOT_SHIFT_INITIAL_DATA[month]
+        : null;
+
+    if (!initialData) return false;
+
+    localStorage.setItem(getMonthStorageKey(month), JSON.stringify(initialData));
+    localStorage.setItem(getInitialSeedKey(month), "true");
+    localStorage.setItem("favotShiftVer1:lastSavedMonth", month);
+
+    return loadData();
+
+}
+
 function collectShiftData() {
 
     const rows = [];
