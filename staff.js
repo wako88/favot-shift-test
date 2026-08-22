@@ -116,6 +116,7 @@ function attachStaffEvents() {
             saveData();
 
             buildTable();
+            renderRestTargetSettings();
 
             renderStaffList();
 
@@ -138,6 +139,7 @@ function attachStaffEvents() {
             saveData();
 
             buildTable();
+            renderRestTargetSettings();
 
             renderStaffList();
 
@@ -160,6 +162,7 @@ function attachStaffEvents() {
             saveStaffMaster();
             saveData();
 
+            renderRestTargetSettings();
             renderStaffList();
 
         });
@@ -190,6 +193,7 @@ function addStaff() {
     saveData();
 
     buildTable();
+    renderRestTargetSettings();
 
     renderStaffList();
 

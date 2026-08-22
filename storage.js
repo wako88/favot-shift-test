@@ -68,6 +68,90 @@ function collectShiftData() {
 
 }
 
+function collectMonthSettings() {
+
+    return {
+        restTargets: collectRestTargetSettings()
+    };
+
+}
+
+function collectRestTargetSettings() {
+
+    const result = {};
+
+    document.querySelectorAll(".restTargetSelect").forEach(select => {
+        const id = Number(select.dataset.id);
+        if (!id) return;
+
+        result[id] = normalizeRestTargetValue(select.value);
+    });
+
+    return result;
+
+}
+
+function normalizeRestTargetValue(value) {
+
+    if (value === 8 || value === "8") return 8;
+    if (value === 9 || value === "9") return 9;
+    return "auto";
+
+}
+
+function getSavedRestTargetSettings(data) {
+
+    const restTargets = data && data.settings && data.settings.restTargets;
+    if (!restTargets || typeof restTargets !== "object") return {};
+
+    return restTargets;
+
+}
+
+function getCurrentRestTargetSetting(staffId) {
+
+    const select = document.querySelector(`.restTargetSelect[data-id="${staffId}"]`);
+    if (!select) return "auto";
+
+    return normalizeRestTargetValue(select.value);
+
+}
+
+function renderRestTargetSettings(settings = {}) {
+
+    const area = document.getElementById("restTargetList");
+    if (!area) return;
+
+    const targetStaff = getShiftTableStaffOrder().filter(staff => isAutoTargetStaff(staff));
+
+    area.innerHTML = targetStaff.map(staff => {
+        const value = normalizeRestTargetValue(settings[staff.id]);
+        return `
+            <label class="restTargetItem">
+                <span>${staff.name}</span>
+                <select class="restTargetSelect" data-id="${staff.id}">
+                    <option value="auto" ${value === "auto" ? "selected" : ""}>自動</option>
+                    <option value="8" ${value === 8 ? "selected" : ""}>8日</option>
+                    <option value="9" ${value === 9 ? "selected" : ""}>9日</option>
+                </select>
+            </label>
+        `;
+    }).join("");
+
+    attachRestTargetSettingEvents();
+
+}
+
+function attachRestTargetSettingEvents() {
+
+    document.querySelectorAll(".restTargetSelect").forEach(select => {
+        select.addEventListener("change", () => {
+            saveData();
+        });
+    });
+
+}
+
 function saveData() {
 
     const shiftData = collectShiftData();
@@ -77,6 +161,8 @@ function saveData() {
         month: monthSelect.value,
 
         staff: cloneStaffList(getBestKnownStaffList(staffList)),
+
+        settings: collectMonthSettings(),
 
         rows: shiftData.rows,
 
@@ -130,6 +216,8 @@ function loadData() {
     }
 
     buildTable();
+
+    renderRestTargetSettings(getSavedRestTargetSettings(data));
 
     const rows = document.querySelectorAll("#shiftBody tr");
 

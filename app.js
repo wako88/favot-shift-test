@@ -55,6 +55,7 @@ monthSelect.addEventListener("change", () => {
 
         loadStaffMaster();
         buildTable();
+        renderRestTargetSettings();
 
     }
 
@@ -69,6 +70,7 @@ const hasStaffMaster = loadStaffMaster();
 if (!loadData()) {
 
     buildTable();
+    renderRestTargetSettings();
 
 }
 

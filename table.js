@@ -64,6 +64,9 @@ function buildTable() {
 
     createHeader(year, month, days);
     createBody(days);
+    if (typeof renderRestTargetSettings === "function") {
+        renderRestTargetSettings(collectRestTargetSettings());
+    }
     attachCellEvents();
     updateCount();
     clearAutoWarnings();
@@ -1954,6 +1957,10 @@ function createAutoShiftContext(attempt = 0) {
             });
             const previousShifts = getPreviousShifts(previousData, staffId);
             const previousRestCount = previousShifts.filter(isRestShift).length;
+            const restTargetSetting = typeof getCurrentRestTargetSetting === "function"
+                ? getCurrentRestTargetSetting(staffId)
+                : "auto";
+            const restTargetMode = restTargetSetting === 8 || restTargetSetting === 9 ? "fixed" : "auto";
 
             return {
                 staff,
@@ -1965,7 +1972,11 @@ function createAutoShiftContext(attempt = 0) {
                 previousConsecutiveWork: countTrailingWorkDays(previousShifts),
                 previousLastShift: previousShifts.length ? previousShifts[previousShifts.length - 1] : "",
                 previousRestCount,
-                targetRestDays: determineTargetRestDays(previousRestCount),
+                restTargetMode,
+                restTargetSetting,
+                targetRestDays: restTargetMode === "fixed"
+                    ? restTargetSetting
+                    : determineTargetRestDays(previousRestCount),
                 counts: getEmptyCounts()
             };
         })
@@ -2848,20 +2859,29 @@ function applyMonthlyRestTargetMix(staffStates, year, month, days) {
     if (staffStates.length <= 1) return;
     if (!shouldMixRestTargets(days)) return;
 
+    const autoStates = staffStates.filter(state => state.restTargetMode !== "fixed");
+    if (autoStates.length === 0) return;
+
     const targets = staffStates.map(state => state.targetRestDays);
     const hasEight = targets.includes(AUTO_SHIFT_CONFIG.minRestDays);
     const hasNine = targets.includes(AUTO_SHIFT_CONFIG.maxRestDays);
 
     const desiredNineCount = Math.max(1, Math.min(staffStates.length - 1, Math.round(staffStates.length / 2)));
-    const orderedStates = getRestTargetRotationOrder(staffStates, year, month);
-    const currentNineCount = targets.filter(target => target === AUTO_SHIFT_CONFIG.maxRestDays).length;
+    const fixedNineCount = staffStates
+        .filter(state => state.restTargetMode === "fixed" && state.targetRestDays === AUTO_SHIFT_CONFIG.maxRestDays)
+        .length;
+    const desiredAutoNineCount = Math.max(0, Math.min(autoStates.length, desiredNineCount - fixedNineCount));
+    const orderedStates = getRestTargetRotationOrder(autoStates, year, month);
+    const currentAutoNineCount = autoStates
+        .filter(state => state.targetRestDays === AUTO_SHIFT_CONFIG.maxRestDays)
+        .length;
 
-    if (currentNineCount === desiredNineCount && hasEight && hasNine) return;
+    if (currentAutoNineCount === desiredAutoNineCount && hasEight && hasNine) return;
 
-    if (currentNineCount < desiredNineCount) {
+    if (currentAutoNineCount < desiredAutoNineCount) {
         orderedStates
             .filter(state => state.targetRestDays === AUTO_SHIFT_CONFIG.minRestDays)
-            .slice(0, desiredNineCount - currentNineCount)
+            .slice(0, desiredAutoNineCount - currentAutoNineCount)
             .forEach(state => {
                 state.targetRestDays = AUTO_SHIFT_CONFIG.maxRestDays;
             });
@@ -2870,7 +2890,7 @@ function applyMonthlyRestTargetMix(staffStates, year, month, days) {
 
     orderedStates
         .filter(state => state.targetRestDays === AUTO_SHIFT_CONFIG.maxRestDays)
-        .slice(0, currentNineCount - desiredNineCount)
+        .slice(0, currentAutoNineCount - desiredAutoNineCount)
         .forEach(state => {
             state.targetRestDays = AUTO_SHIFT_CONFIG.minRestDays;
         });
