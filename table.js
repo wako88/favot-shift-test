@@ -508,7 +508,12 @@ function getOptionalSlots(dayPlans) {
 
 function selectOptionalSlots(context, dayPlans, optionalNeeded) {
 
-    const available = getOptionalSlots(dayPlans).filter(slot => !slot.active && !slot.assigned);
+    const available = getOptionalSlots(dayPlans).filter(slot => {
+        if (slot.active || slot.assigned) return false;
+        // 木曜日はauto対象4名のうち必ず2名休みにするため、木曜遅のoptional枠は採用しない。
+        if (isThursdayDay(context, slot.day)) return false;
+        return true;
+    });
 
     if (optionalNeeded <= 0) return [];
 
@@ -860,9 +865,10 @@ function enumerateRemainingDayAssignments(context, dayPlan, fixed) {
     const openSlots = getOpenActiveDaySlots(dayPlan)
         .filter(slot => !fixed.usedShifts.has(slot.shift));
     const openStaff = context.staffStates.filter(state => !fixed.assignments.has(state.staff.id));
-    const restNeeded = openStaff.length - openSlots.length;
+    const restNeeded = getRequiredRestCountForDay(context, dayPlan, fixed, openStaff.length, openSlots.length);
 
     if (restNeeded < 0) return [];
+    if (openSlots.length + restNeeded > openStaff.length) return [];
     if (openStaff.length === 0) return [{ assignments: [] }];
 
     const roles = [
@@ -906,6 +912,26 @@ function enumerateRemainingDayAssignments(context, dayPlan, fixed) {
 function getOpenActiveDaySlots(dayPlan) {
 
     return dayPlan.slots.filter(slot => slot.active && !slot.assigned);
+
+}
+
+function getRequiredRestCountForDay(context, dayPlan, fixed, openStaffCount, openSlotCount) {
+
+    const defaultRestNeeded = openStaffCount - openSlotCount;
+    if (!isThursdayDay(context, dayPlan.day)) return defaultRestNeeded;
+
+    const fixedRestCount = Array.from(fixed.assignments.values())
+        .filter(shift => isRestShift(shift))
+        .length;
+
+    return 2 - fixedRestCount;
+
+}
+
+function isThursdayDay(context, day) {
+
+    const date = new Date(context.year, context.month - 1, day + 1);
+    return date.getDay() === 4;
 
 }
 
@@ -1795,6 +1821,7 @@ function fillV2RestCells(context, targets) {
         for (let day = 0; day < context.days; day++) {
             if (state.shifts[day] !== "") continue;
             if (!canAssignShift(context, state, day, REST_SHIFT)) continue;
+            if (isThursdayDay(context, day) && countAutoTargetRestOnDay(context, day) >= 2) continue;
 
             const target = targets.get(state.staff.id);
             const maxRest = target ? Math.min(AUTO_SHIFT_CONFIG.maxRestDays, Math.max(target.rest, AUTO_SHIFT_CONFIG.minRestDays)) : AUTO_SHIFT_CONFIG.maxRestDays;
@@ -5032,6 +5059,7 @@ function countAbsoluteViolations(context) {
     });
 
     count += countThreeConsecutiveRestBlocks(context) * 3;
+    count += countThursdayRestRuleViolations(context) * 5;
 
     for (let day = 0; day < context.days - 1; day++) {
         const night1Staff = context.staffStates.find(state => state.shifts[day] === "夜①");
@@ -5064,6 +5092,25 @@ function countAbsoluteViolations(context) {
     count += countMonthBoundaryGlobalRuleViolations(context);
 
     return count;
+
+}
+
+function countThursdayRestRuleViolations(context) {
+
+    let count = 0;
+
+    for (let day = 0; day < context.days; day++) {
+        if (!isThursdayDay(context, day)) continue;
+        if (countAutoTargetRestOnDay(context, day) !== 2) count++;
+    }
+
+    return count;
+
+}
+
+function countAutoTargetRestOnDay(context, day) {
+
+    return context.staffStates.filter(state => isRestShift(state.shifts[day])).length;
 
 }
 
@@ -5262,6 +5309,16 @@ if (date.getDay() === 3) {
 
         if (!hasShiftByOtherStaff(context, day + 1, EARLY2_SHIFT, night2Staff)) {
             warnings.push(`⚠ ${day + 2}日（木）：${getShiftDisplayName(EARLY2_SHIFT)}がありません`);
+        }
+    }
+
+    for (let day = 0; day < context.days; day++) {
+        if (!isThursdayDay(context, day)) continue;
+
+        const restStates = context.staffStates.filter(state => isRestShift(state.shifts[day]));
+        if (restStates.length !== 2) {
+            warnings.push(`⚠ ${day + 1}日（木）：休みが${restStates.length}名です（2名必要）`);
+            context.staffStates.forEach(state => markCells(state, day, day));
         }
     }
 
